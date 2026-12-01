@@ -1,0 +1,237 @@
+{
+  "version": "2026.12",
+  "description": "Постоянная база наборов подвесов пользователя WT Pulse (не удаляется при сбросе боя).",
+  "vehicles": [
+    {
+      "canonical_name": "Су-30СМ2",
+      "class": "Истребитель",
+      "aliases": [
+        "су-30см2",
+        "су-30см",
+        "su-30sm2",
+        "su-30sm",
+        "su_30sm2",
+        "su_30sm"
+      ],
+      "has_pure_air_preset": true,
+      "pure_air_preset_name": "Набор №1",
+      "primary_strike_preset_name": "Набор №5",
+      "manual_strip_advice": null,
+      "presets": [
+        {
+          "name": "Набор №1",
+          "role": "pure_air",
+          "is_primary_strike": false,
+          "is_min_sp": true,
+          "available_at_match_start": false,
+          "summary": "Чистый воздух (только УРВВ, минимальная цена вылета)"
+        },
+        {
+          "name": "Набор №2",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Ударный пресет (КАБ/УРВП + УРВВ)"
+        },
+        {
+          "name": "Набор №3",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Ударный пресет (бежевые бомбы/УРВП + УРВВ)"
+        },
+        {
+          "name": "Набор №4",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Ударный пресет (оранжевые КАБ + бежевые бомбы + УРВВ)"
+        },
+        {
+          "name": "Набор №5",
+          "role": "heavy_strike",
+          "is_primary_strike": true,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Основной штурмовой: тяжёлый ударный пресет (серые КАБ/УРВП + УРВВ)"
+        }
+      ]
+    },
+    {
+      "canonical_name": "Су-30МК2 AMV",
+      "class": "Истребитель",
+      "aliases": [
+        "су-30мк2 amv",
+        "су-30мк2",
+        "su-30mk2 amv",
+        "su-30mk2",
+        "su_30mk2_amv",
+        "su_30mk2"
+      ],
+      "has_pure_air_preset": false,
+      "pure_air_preset_name": null,
+      "primary_strike_preset_name": "Набор №4",
+      "manual_strip_advice": "В избранном только ударные наборы (основной №4) — вручную снимите ударные подвесы и оставьте только УРВВ",
+      "presets": [
+        {
+          "name": "Х-31П Л-112 х6",
+          "role": "sead",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Специализированный ударный/ПРР (6 противорадиолокационных ракет)"
+        },
+        {
+          "name": "Набор №3",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Смешанный ударный (красные/фиолетовые УРВП + УРВВ)"
+        },
+        {
+          "name": "Набор №4",
+          "role": "heavy_strike",
+          "is_primary_strike": true,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Основной штурмовой: тяжёлый ударный (оранжевые КАБ + красные УРВП + УРВВ)"
+        },
+        {
+          "name": "Набор №7",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Смешанный ударный пресет (красные и фиолетовые УРВП + УРВВ)"
+        },
+        {
+          "name": "Набор №11",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Смешанный ударный пресет (красные и фиолетовые УРВП + УРВВ)"
+        }
+      ]
+    },
+    {
+      "canonical_name": "JAS39 / JAS39-5",
+      "class": "Истребитель",
+      "aliases": [
+        "jas39",
+        "jas39-5",
+        "jas39a",
+        "jas39c",
+        "jas-39",
+        "jas_39",
+        "gripen"
+      ],
+      "has_pure_air_preset": false,
+      "pure_air_preset_name": null,
+      "primary_strike_preset_name": "Набор №2",
+      "manual_strip_advice": "В избранном только ударные наборы (основной №2) — вручную снимите ударные подвесы и оставьте только УРВВ",
+      "presets": [
+        {
+          "name": "Набор №1",
+          "role": "light_strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Лёгкий ударный (блоки НАР + ПТБ + УРВВ)"
+        },
+        {
+          "name": "Набор №2",
+          "role": "strike",
+          "is_primary_strike": true,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Основной штурмовой: ударный (оранжевые КАБ + ПТБ + УРВВ)"
+        },
+        {
+          "name": "Набор №3",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Ударный с контейнером (бежевые КАБ + прицельный контейнер + УРВВ)"
+        },
+        {
+          "name": "Набор №4",
+          "role": "strike",
+          "is_primary_strike": false,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Комбинированный ударный (блоки НАР + бомбы + прицельный контейнер + УРВВ)"
+        }
+      ]
+    },
+    {
+      "canonical_name": "Su-30MKK",
+      "class": "Истребитель",
+      "aliases": [
+        "su-30mkk",
+        "су-30мкк",
+        "su_30mkk"
+      ],
+      "has_pure_air_preset": true,
+      "pure_air_preset_name": "Набор №1",
+      "primary_strike_preset_name": "Набор №2",
+      "manual_strip_advice": null,
+      "presets": [
+        {
+          "name": "Набор №1",
+          "role": "pure_air",
+          "is_primary_strike": false,
+          "is_min_sp": true,
+          "available_at_match_start": false,
+          "summary": "Чистый воздух (только УРВВ, минимальная цена вылета)"
+        },
+        {
+          "name": "Набор №2",
+          "role": "strike",
+          "is_primary_strike": true,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Основной штурмовой: ударный пресет (оранжевые КАБ + УРВВ)"
+        }
+      ]
+    },
+    {
+      "canonical_name": "Ка-50",
+      "class": "Ударный вертолёт",
+      "aliases": [
+        "ка-50",
+        "ka-50",
+        "ka_50",
+        "ка50",
+        "ka50"
+      ],
+      "has_pure_air_preset": false,
+      "pure_air_preset_name": null,
+      "primary_strike_preset_name": "9К127 Вихрь х12",
+      "manual_strip_advice": null,
+      "presets": [
+        {
+          "name": "С-8КО х80",
+          "role": "light_rocket_heli",
+          "is_primary_strike": false,
+          "is_min_sp": true,
+          "available_at_match_start": true,
+          "summary": "Лёгкий ударный (только НАР, минимальная цена вылета — доступен в начале боя)"
+        },
+        {
+          "name": "9К127 Вихрь х12",
+          "role": "atgm_heli",
+          "is_primary_strike": true,
+          "is_min_sp": false,
+          "available_at_match_start": false,
+          "summary": "Основной ПТУР: тяжёлый ударный пресет (12 ПТУР «Вихрь», высокая цена в ОВ)"
+        }
+      ]
+    }
+  ]
+}

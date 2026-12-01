@@ -1,0 +1,42 @@
+{
+  "version": "2026.11",
+  "description": "База ЗСУ (SPAA) и ЗРК War Thunder (точные короткие имена _1 из units.csv для RU и EN клиентов). Свободно редактируется без перекомпиляции.",
+  "exact_vehicles": [
+    "Панцирь-С1", "Pantsir-S1", "Панцирь СМ-СВ", "Pantsir SM-SV",
+    "\"БУК-М3\" (СОУ)", "\"БУК-М3\" (СОЦ)", "\"BUK-M3\" (TELAR)", "\"BUK-M3\" (TADS)", "BUK-M3 (TELAR)", "БУК-М3 (СОУ)",
+    "2С6", "2S6",
+    "Тор-М1", "Tor-M1",
+    "Стрела-10М2", "Strela-10M2", "Strela-10M", "Стрела-10М",
+    "Оса-АКМ", "Osa-AKM", "Osa-AK", "Оса-АК",
+    "ЗСУ-23-4", "ZSU-23-4", "ЗСУ-23-4М4", "ZSU-23-4M4", "ЗСУ-23-4В", "ZSU-23-4V", "ЗСУ-23-4М2", "ZSU-23-4M2",
+    "ЗСУ-37-2", "ZSU-37-2", "ЗСУ-57-2", "ZSU-57-2",
+    "БТР-ЗД", "BTR-ZD", "БТР-152Д", "BTR-152D", "БТР-152А", "BTR-152A",
+    "M53/59", "М53/59", "2С38", "2S38",
+    "FlaRakRad", "FlakRakRad", "FlaRakPz 1",
+    "IRIS-T SLM (СОУ)", "IRIS-T SLM (СОЦ)", "IRIS-T SLM (TEL)", "IRIS-T SLM (TADS)",
+    "Gepard", "Gepard 1A2", "Ozelot", "Wiesel 1A4", "Luchs A2",
+    "Kugelblitz", "Flakpanzer 341", "Coelian", "Zerstörer 45", "Ostwind II", "Ostwind", "Wirbelwind",
+    "ADATS", "ADATS (M113)", "LAV-AD", "XM975", "Imp.Chaparral", "M247", "XM246", "M163", "Skink", "M42", "M19A1",
+    "CLAWS (TEL)", "CLAWS (TADS)", "CLAWS (СОУ)", "CLAWS (СОЦ)",
+    "NASAMS 3 (TEL)", "NASAMS 3 (TADS)", "NASAMS 3 (СОУ)", "NASAMS 3 (СОЦ)",
+    "Sky Sabre (TEL)", "Sky Sabre (TADS)", "Sky Sabre (СОУ)", "Sky Sabre (СОЦ)",
+    "Stormer HVM", "Stormer AD", "Rapier", "Tracked Rapier",
+    "Chieftain Marksman", "ZA-35", "Falcon", "Bosvark", "Ystervark", "Crusader AA Mk II", "Crusader AA Mk.II",
+    "HQ17", "HQ-17", "HQ11", "FK-2000", "CS/SA5", "Antelope", "PGZ04A", "PGZ09", "PGZ88", "WZ305", "ZSD63/PG87", "ZSL92",
+    "Type 81 (C)", "Type 93", "Type 87", "SUB-I-II",
+    "Tan-SAM Kai (TEL)", "Tan-SAM Kai (TADS)", "Tan-SAM Kai (СОУ)", "Tan-SAM Kai (СОЦ)",
+    "Type 03 (TEL)", "Type 03 (TADS)", "Type 03 (СОУ)", "Type 03 (СОЦ)",
+    "OTOMATIC", "SIDAM 25", "SIDAM 25 (Mistral)", "Leopard 40/70", "R3 T20 FA-HS", "M42 Contraereo",
+    "FSAF SAMP/T (TEL)", "FSAF SAMP/T (TADS)", "FSAF SAMP/T (СОУ)", "FSAF SAMP/T (СОЦ)",
+    "FSAF SAMP/T (Mamba) (TEL)", "FSAF SAMP/T (Mamba) (TADS)", "FSAF SAMP/T (Mamba) (СОУ)", "FSAF SAMP/T (Mamba) (СОЦ)",
+    "ItO 90M", "ITO 90M", "Roland 1", "SANTAL", "AMX-30 S DCA", "Cheetah PRTL", "AMX-13 DCA 40", "AMX-10P", "TPK 6.41",
+    "EldE 98", "NOMADS", "ASRAD-R", "Lvkv 9040C", "ItPsV Leopard", "Lvrbv 701", "VEAK 40", "Lvkv 42", "L-62 ANTI II",
+    "SPYDER", "Machbet", "Hovet", "TCM-20"
+  ],
+  "substring_keywords": [
+    "(tel)", "(telar)", "(tads)", "(соу)", "(соц)",
+    "зсу-", "zsu-", "flarak", "flakpanzer", "gepard", "sidam", "stormer",
+    "strela-10", "стрела-10", "pantsir", "панцирь", "бук-м3", "buk-m3",
+    "adats", "ito 90", "marksman", "chaparral", "osa-ak", "оса-ак", "lvkv", "pgz", "nasams", "samp/t", "iris-t"
+  ]
+}

@@ -1,0 +1,26 @@
+#define RT_MANIFEST 24
+1 ICON "icons/app.ico"
+1 RT_MANIFEST "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904E4"
+        BEGIN
+            VALUE "CompanyName", "WT Pulse Open Companion"
+            VALUE "FileDescription", "WT Pulse Tactical Overlay for War Thunder"
+            VALUE "FileVersion", "1.1.0"
+            VALUE "InternalName", "wt-pulse.exe"
+            VALUE "OriginalFilename", "wt-pulse.exe"
+            VALUE "ProductName", "WT Pulse"
+            VALUE "ProductVersion", "1.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1252
+    END
+END

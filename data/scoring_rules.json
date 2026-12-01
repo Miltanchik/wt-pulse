@@ -1,0 +1,8 @@
+{
+  "kill_points": 200,
+  "air_kill_points": 240,
+  "assist_points": 90,
+  "crit_hit_points": 45,
+  "death_points": 30,
+  "assist_window_secs": 60
+}
