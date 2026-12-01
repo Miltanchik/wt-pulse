@@ -1,16 +1,36 @@
 use crate::audio::cues::SoundCueKind;
-use crate::config::vehicle_db::{TacticalDatabase, ThreatCategory};
+use crate::config::vehicle_db::{normalize_vehicle_key, TacticalDatabase, ThreatCategory};
 use crate::domain::parser::{normalize_player_identity, ActorUnit, CombatEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const DEAD_ENEMY_RETENTION_SECS: u64 = 15;
+const SAME_DEATH_DEDUP_SECS: u64 = 3;
+const STALE_CRIT_AFTER_DEATH_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TeamAlignment {
     Friendly,
     Enemy,
     Unknown,
+}
+
+/// Synchronized match-wide counters for the enemy roster header and tactical HUD.
+/// Unlike counting only visible UI rows, `destroyed_enemy_vehicles` and `eliminated_enemies`
+/// persist accurately across 15s row eviction, enemy respawns, IFF retroactive anchoring,
+/// and when `show_dead_enemies == false`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RosterCounters {
+    /// Currently alive confirmed enemy players tracked in active vehicles
+    pub alive_enemies: usize,
+    /// Total confirmed enemy vehicle destructions/deaths in this match
+    pub destroyed_enemy_vehicles: u32,
+    /// Distinct confirmed enemy players who have died at least once in this match
+    pub dead_enemy_players_seen: usize,
+    /// Confirmed enemy players eliminated / disconnected from the match (HUD + Tab synced)
+    pub eliminated_enemies: usize,
+    /// Confirmed allied players eliminated / disconnected from the match (HUD + Tab synced)
+    pub eliminated_allies: usize,
 }
 
 /// Weighted Disjoint-Set (Union-Find) with parity bit to solve 2-Coloring IFF over kill-feed interactions.
@@ -187,6 +207,18 @@ pub struct MatchTracker {
     team_graph: BipartiteTeamGraph,
     revenge_watchlist: HashMap<String, RevengeWatchEntry>,
     my_canonical_nick: String,
+
+    /// Persistent match-wide death count per canonical player key.
+    /// Never wiped by 15s visual row eviction or respawns; retroactively counted as IFF anchors.
+    player_deaths: HashMap<String, u32>,
+    /// Recent death dedup (`canonical_key -> (timestamp, normalized_vehicle_key)`) so `SelfDeath` + `Kill`
+    /// emitted within 3 seconds for the same vehicle death count once instead of twice.
+    last_death_record: HashMap<String, (Instant, String)>,
+    /// Players confirmed disconnected from the match via `/hudmsg` (`canonical_key -> short_name`).
+    disconnected_players: HashMap<String, String>,
+    /// Eliminated players observed on Tab scoreboard (kept synced with `TacticalAdvisor`).
+    tab_eliminated_enemies: HashSet<String>,
+    tab_eliminated_allies: HashSet<String>,
 }
 
 impl MatchTracker {
@@ -196,6 +228,11 @@ impl MatchTracker {
             team_graph: BipartiteTeamGraph::default(),
             revenge_watchlist: HashMap::with_capacity(16),
             my_canonical_nick: String::new(),
+            player_deaths: HashMap::with_capacity(36),
+            last_death_record: HashMap::with_capacity(36),
+            disconnected_players: HashMap::with_capacity(24),
+            tab_eliminated_enemies: HashSet::with_capacity(16),
+            tab_eliminated_allies: HashSet::with_capacity(16),
         };
         tracker.set_player_nickname(player_nickname);
         tracker
@@ -214,15 +251,20 @@ impl MatchTracker {
         self.players.clear();
         self.team_graph.clear();
         self.revenge_watchlist.clear();
+        self.player_deaths.clear();
+        self.last_death_record.clear();
+        self.disconnected_players.clear();
+        self.tab_eliminated_enemies.clear();
+        self.tab_eliminated_allies.clear();
         if !self.my_canonical_nick.is_empty() {
             self.team_graph
                 .force_anchor_local_player(&self.my_canonical_nick);
         }
     }
 
-    /// Removes destroyed vehicles strictly once they cross the 15.0-second mark after death.
-    /// Returns `true` ONLY at the exact moment one or more expired rows are removed,
-    /// avoiding per-second UI redraws.
+    /// Removes destroyed vehicles from the visual roster strictly once they cross the 15.0-second mark after death.
+    /// Does NOT decrement match-wide `player_deaths` / `destroyed_enemy_vehicles` counters!
+    /// Returns `true` ONLY at the exact moment one or more expired rows are removed.
     pub fn evict_expired_dead(&mut self, now: Instant) -> bool {
         let ttl = Duration::from_secs(DEAD_ENEMY_RETENTION_SECS);
         let before_len = self.players.len();
@@ -244,6 +286,42 @@ impl MatchTracker {
             .retain(|_, entry| now.duration_since(entry.killed_at) <= max_dur);
     }
 
+    /// Records a match-wide death for `victim` with 3-second same-vehicle deduplication.
+    fn record_player_death(&mut self, victim: &ActorUnit, now: Instant) {
+        if victim.canonical_key.is_empty() {
+            return;
+        }
+        let veh_key = normalize_vehicle_key(&victim.vehicle);
+        if let Some((prev_ts, prev_veh)) = self.last_death_record.get(&victim.canonical_key) {
+            if now.duration_since(*prev_ts) <= Duration::from_secs(SAME_DEATH_DEDUP_SECS)
+                && (prev_veh == &veh_key || prev_veh.is_empty() || veh_key.is_empty())
+            {
+                return;
+            }
+        }
+        self.last_death_record
+            .insert(victim.canonical_key.clone(), (now, veh_key));
+        let count = self
+            .player_deaths
+            .entry(victim.canonical_key.clone())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn is_recently_dead_in_same_vehicle(&self, actor: &ActorUnit, now: Instant) -> bool {
+        let Some(rec) = self.players.get(&actor.canonical_key) else {
+            return false;
+        };
+        if rec.alive {
+            return false;
+        }
+        let Some(died_at) = rec.died_at else {
+            return false;
+        };
+        now.duration_since(died_at) <= Duration::from_secs(STALE_CRIT_AFTER_DEATH_SECS)
+            && normalize_vehicle_key(&rec.vehicle) == normalize_vehicle_key(&actor.vehicle)
+    }
+
     pub fn ingest_event(
         &mut self,
         event: &CombatEvent,
@@ -263,6 +341,8 @@ impl MatchTracker {
             } => {
                 self.update_team_relations(attacker, Some(victim), *api_enemy_flag);
 
+                let is_self_kill = attacker.canonical_key == victim.canonical_key;
+
                 if !self.my_canonical_nick.is_empty()
                     && attacker.canonical_key == self.my_canonical_nick
                     && victim.canonical_key != self.my_canonical_nick
@@ -276,16 +356,22 @@ impl MatchTracker {
                     );
                 }
 
-                if let Some(cue) = self.upsert_actor(
-                    attacker,
-                    true,
-                    db,
-                    now,
-                    revenge_min_secs,
-                    revenge_max_secs,
-                ) {
-                    pending_cue = pick_higher_cue(pending_cue, cue);
+                if !is_self_kill {
+                    // Attacker is confirmed alive -> clear any stale Tab/disconnect elimination
+                    self.clear_elimination_on_live_activity(&attacker.canonical_key);
+                    if let Some(cue) = self.upsert_actor(
+                        attacker,
+                        true,
+                        db,
+                        now,
+                        revenge_min_secs,
+                        revenge_max_secs,
+                    ) {
+                        pending_cue = pick_higher_cue(pending_cue, cue);
+                    }
                 }
+
+                self.record_player_death(victim, now);
                 let _ = self.upsert_actor(
                     victim,
                     false,
@@ -301,6 +387,7 @@ impl MatchTracker {
                 api_enemy_flag,
             } => {
                 self.update_team_relations(attacker, Some(victim), *api_enemy_flag);
+                self.clear_elimination_on_live_activity(&attacker.canonical_key);
 
                 if let Some(cue) = self.upsert_actor(
                     attacker,
@@ -312,15 +399,20 @@ impl MatchTracker {
                 ) {
                     pending_cue = pick_higher_cue(pending_cue, cue);
                 }
-                if let Some(cue) = self.upsert_actor(
-                    victim,
-                    true,
-                    db,
-                    now,
-                    revenge_min_secs,
-                    revenge_max_secs,
-                ) {
-                    pending_cue = pick_higher_cue(pending_cue, cue);
+
+                // Do NOT resurrect a victim who already died in this exact vehicle within the last 5s
+                // (happens when crit/fire and kill arrive out-of-order across `events` / `damage`).
+                if !self.is_recently_dead_in_same_vehicle(victim, now) {
+                    if let Some(cue) = self.upsert_actor(
+                        victim,
+                        true,
+                        db,
+                        now,
+                        revenge_min_secs,
+                        revenge_max_secs,
+                    ) {
+                        pending_cue = pick_higher_cue(pending_cue, cue);
+                    }
                 }
             }
             CombatEvent::DirectAssist {
@@ -338,6 +430,7 @@ impl MatchTracker {
                     self.team_graph
                         .anchor_player(&victim.canonical_key, TeamAlignment::Enemy);
                 }
+                self.record_player_death(victim, now);
                 let _ = self.upsert_actor(
                     victim,
                     false,
@@ -355,6 +448,7 @@ impl MatchTracker {
                     self.team_graph
                         .anchor_player(&actor.canonical_key, TeamAlignment::Enemy);
                 }
+                self.clear_elimination_on_live_activity(&actor.canonical_key);
                 if let Some(cue) = self.upsert_actor(
                     actor,
                     true,
@@ -367,10 +461,212 @@ impl MatchTracker {
                 }
             }
             CombatEvent::ZoneCapture { actor: None, .. } => {}
+            CombatEvent::PlayerSpottedAlive {
+                actor,
+                api_enemy_flag,
+            } => {
+                if *api_enemy_flag {
+                    self.team_graph
+                        .anchor_player(&actor.canonical_key, TeamAlignment::Enemy);
+                }
+                self.clear_elimination_on_live_activity(&actor.canonical_key);
+                if !self.is_recently_dead_in_same_vehicle(actor, now) {
+                    if let Some(cue) = self.upsert_actor(
+                        actor,
+                        true,
+                        db,
+                        now,
+                        revenge_min_secs,
+                        revenge_max_secs,
+                    ) {
+                        pending_cue = pick_higher_cue(pending_cue, cue);
+                    }
+                }
+            }
+            CombatEvent::PlayerDisconnected {
+                short_name,
+                canonical_key,
+                api_enemy_flag,
+                ..
+            } => {
+                if !canonical_key.is_empty() && canonical_key != &self.my_canonical_nick {
+                    if *api_enemy_flag {
+                        self.team_graph
+                            .anchor_player(canonical_key, TeamAlignment::Enemy);
+                    }
+                    self.disconnected_players
+                        .entry(canonical_key.clone())
+                        .or_insert_with(|| short_name.clone());
+                    // Mark tracked vehicle as no longer alive so disconnected enemies drop from "Живы"
+                    if let Some(rec) = self.players.get_mut(canonical_key) {
+                        if rec.alive {
+                            rec.alive = false;
+                            rec.died_at = Some(now);
+                            rec.is_revenge_threat = false;
+                        }
+                    }
+                }
+            }
         }
 
         self.refresh_all_alignments();
         pending_cue
+    }
+
+    fn clear_elimination_on_live_activity(&mut self, canonical_key: &str) {
+        if canonical_key.is_empty() {
+            return;
+        }
+        self.tab_eliminated_enemies.remove(canonical_key);
+        self.tab_eliminated_allies.remove(canonical_key);
+        self.disconnected_players.remove(canonical_key);
+    }
+
+    /// Synchronizes Tab scoreboard OCR results into `MatchTracker`:
+    /// - Anchors ally & enemy players into the IFF bipartite graph (resolves Unknown alignments immediately!).
+    /// - Marks Tab-eliminated players as `!alive` in the active roster.
+    /// - Un-eliminates players confirmed bright/alive on a newer Tab scan.
+    pub fn sync_tab_roster(
+        &mut self,
+        alive_allies: &[String],
+        eliminated_allies: &[String],
+        alive_enemies: &[String],
+        eliminated_enemies: &[String],
+        now: Instant,
+    ) {
+        for raw in alive_allies {
+            let key = normalize_player_identity(raw);
+            if !key.is_empty() {
+                self.team_graph.anchor_player(&key, TeamAlignment::Friendly);
+                self.tab_eliminated_allies.remove(&key);
+            }
+        }
+
+        for raw in alive_enemies {
+            let key = normalize_player_identity(raw);
+            if !key.is_empty() && key != self.my_canonical_nick {
+                self.team_graph.anchor_player(&key, TeamAlignment::Enemy);
+                self.tab_eliminated_enemies.remove(&key);
+            }
+        }
+
+        for raw in eliminated_allies {
+            let key = normalize_player_identity(raw);
+            if !key.is_empty() && key != self.my_canonical_nick {
+                self.team_graph.anchor_player(&key, TeamAlignment::Friendly);
+                self.tab_eliminated_allies.insert(key.clone());
+                if let Some(rec) = self.players.get_mut(&key) {
+                    if rec.alive {
+                        rec.alive = false;
+                        rec.died_at = Some(now);
+                        rec.is_revenge_threat = false;
+                    }
+                }
+            }
+        }
+
+        for raw in eliminated_enemies {
+            let key = normalize_player_identity(raw);
+            if !key.is_empty() && key != self.my_canonical_nick {
+                self.team_graph.anchor_player(&key, TeamAlignment::Enemy);
+                self.tab_eliminated_enemies.insert(key.clone());
+                if let Some(rec) = self.players.get_mut(&key) {
+                    if rec.alive {
+                        rec.alive = false;
+                        rec.died_at = Some(now);
+                        rec.is_revenge_threat = false;
+                    }
+                }
+            }
+        }
+
+        self.refresh_all_alignments();
+    }
+
+    /// Returns `(disconnected_enemy_names, disconnected_ally_names)` for all HUD-disconnected players
+    /// whose team alignment has been confirmed by the IFF graph.
+    pub fn confirmed_disconnected_by_team(&mut self) -> (Vec<String>, Vec<String>) {
+        let mut enemies = Vec::new();
+        let mut allies = Vec::new();
+        let entries: Vec<(String, String)> = self
+            .disconnected_players
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, name) in entries {
+            match self.team_graph.alignment_of(&key) {
+                TeamAlignment::Enemy => enemies.push(name),
+                TeamAlignment::Friendly => allies.push(name),
+                TeamAlignment::Unknown => {}
+            }
+        }
+        (enemies, allies)
+    }
+
+    /// Computes accurate, synchronized match-wide counters that never drop to 0 on 15s row eviction,
+    /// respawn overwrite, or `show_dead_enemies == false`.
+    pub fn build_roster_counters(&mut self) -> RosterCounters {
+        let has_nick = !self.my_canonical_nick.is_empty();
+        let is_counted_enemy = |align: TeamAlignment, key: &str| -> bool {
+            if !self.my_canonical_nick.is_empty() && key == self.my_canonical_nick {
+                return false;
+            }
+            match align {
+                TeamAlignment::Enemy => true,
+                TeamAlignment::Friendly => false,
+                TeamAlignment::Unknown => !has_nick,
+            }
+        };
+
+        let alive_enemies = self
+            .players
+            .iter()
+            .filter(|(k, rec)| rec.alive && is_counted_enemy(rec.alignment, k))
+            .count();
+
+        let mut destroyed_enemy_vehicles: u32 = 0;
+        let mut dead_enemy_players_seen: usize = 0;
+
+        let death_entries: Vec<(String, u32)> = self
+            .player_deaths
+            .iter()
+            .map(|(k, &c)| (k.clone(), c))
+            .collect();
+        for (key, count) in death_entries {
+            let align = self.team_graph.alignment_of(&key);
+            if is_counted_enemy(align, &key) && count > 0 {
+                destroyed_enemy_vehicles = destroyed_enemy_vehicles.saturating_add(count);
+                dead_enemy_players_seen += 1;
+            }
+        }
+
+        let mut elim_enemy_keys = self.tab_eliminated_enemies.clone();
+        let mut elim_ally_keys = self.tab_eliminated_allies.clone();
+
+        let disc_keys: Vec<String> = self.disconnected_players.keys().cloned().collect();
+        for key in disc_keys {
+            match self.team_graph.alignment_of(&key) {
+                TeamAlignment::Enemy => {
+                    elim_enemy_keys.insert(key);
+                }
+                TeamAlignment::Friendly => {
+                    elim_ally_keys.insert(key);
+                }
+                TeamAlignment::Unknown => {
+                    if !has_nick {
+                        elim_enemy_keys.insert(key);
+                    }
+                }
+            }
+        }
+
+        RosterCounters {
+            alive_enemies,
+            destroyed_enemy_vehicles,
+            dead_enemy_players_seen,
+            eliminated_enemies: elim_enemy_keys.len(),
+            eliminated_allies: elim_ally_keys.len(),
+        }
     }
 
     fn update_team_relations(
@@ -391,6 +687,7 @@ impl MatchTracker {
                 }
             } else if let Some(v) = victim {
                 if v.canonical_key == self.my_canonical_nick {
+                    // Only anchor attacker as enemy if not already confirmed friendly (protects against teamkill)
                     self.team_graph
                         .anchor_player(&attacker.canonical_key, TeamAlignment::Enemy);
                 }
@@ -613,8 +910,113 @@ mod tests {
         assert_eq!(tracker.build_enemy_rows(true, false).len(), 1);
         assert!(!tracker.build_enemy_rows(true, false)[0].alive);
 
-        // At t = +15s, EnemySpaa is evicted cleanly
+        let c1 = tracker.build_roster_counters();
+        assert_eq!(c1.alive_enemies, 0);
+        assert_eq!(c1.destroyed_enemy_vehicles, 1);
+
+        // At t = +15s, EnemySpaa row is evicted cleanly, BUT match-wide death counter MUST STAY 1!
         assert!(tracker.evict_expired_dead(t0 + Duration::from_secs(15)));
         assert!(tracker.build_enemy_rows(true, false).is_empty());
+
+        let c2 = tracker.build_roster_counters();
+        assert_eq!(c2.alive_enemies, 0);
+        assert_eq!(c2.destroyed_enemy_vehicles, 1);
+        assert_eq!(c2.dead_enemy_players_seen, 1);
+    }
+
+    #[test]
+    fn death_counter_survives_respawns_retroactive_iff_and_deduplicates_double_reports() {
+        let db = TacticalDatabase::load();
+        let mut tracker = MatchTracker::new("Miltunya");
+        let t0 = Instant::now();
+
+        // 1. Early kill BEFORE IFF connects Ally1/Enemy1 to Miltunya
+        let early = parse_hud_message(
+            "Ally1 (Т-90М) уничтожил Enemy1 (Leopard 2A7V)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&early, &db, t0, 15, 90);
+
+        // Same death reported via SelfDeath 1s later -> MUST deduplicate!
+        let dup_self = parse_hud_message(
+            "Enemy1 (Leopard 2A7V) покинул технику.",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&dup_self, &db, t0 + Duration::from_secs(1), 15, 90);
+
+        // Out-of-order crit 1s after death MUST NOT resurrect Enemy1!
+        let late_crit = parse_hud_message(
+            "Ally1 (Т-90М) поджёг Enemy1 (Leopard 2A7V)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&late_crit, &db, t0 + Duration::from_secs(2), 15, 90);
+
+        // 2. Now Miltunya kills Enemy1's respawned 2nd vehicle -> anchors Enemy1 as Enemy!
+        // Wait: first Enemy1 respawns and gets an award in a new vehicle (F-16C)
+        let respawn_award = parse_hud_message(
+            "Enemy1 (F-16C) получил \"Спасатель наземной техники\"",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&respawn_award, &db, t0 + Duration::from_secs(25), 15, 90);
+
+        // Now Miltunya kills Enemy1 (F-16C) -> anchors Enemy1 as Enemy (and retroactively counts death #1 + death #2 = 2!)
+        let second_kill = parse_hud_message(
+            "Miltunya (Панцирь-С1) сбил Enemy1 (F-16C)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&second_kill, &db, t0 + Duration::from_secs(30), 15, 90);
+
+        let counters = tracker.build_roster_counters();
+        assert_eq!(counters.alive_enemies, 0);
+        assert_eq!(counters.destroyed_enemy_vehicles, 2);
+        assert_eq!(counters.dead_enemy_players_seen, 1);
+
+        // 3. Disconnect event marks Enemy1 as eliminated and syncs to TacticalAdvisor
+        let disc = parse_hud_message("Enemy1 потерял связь", false, &db.locale).unwrap();
+        tracker.ingest_event(&disc, &db, t0 + Duration::from_secs(35), 15, 90);
+
+        let counters_after_disc = tracker.build_roster_counters();
+        assert_eq!(counters_after_disc.eliminated_enemies, 1);
+        let (disc_enemies, disc_allies) = tracker.confirmed_disconnected_by_team();
+        assert_eq!(disc_enemies, vec!["Enemy1".to_string()]);
+        assert!(disc_allies.is_empty());
+    }
+
+    #[test]
+    fn tab_sync_anchors_iff_and_marks_eliminated_enemies_dead() {
+        let db = TacticalDatabase::load();
+        let mut tracker = MatchTracker::new("Miltunya");
+        let t0 = Instant::now();
+
+        // Unanchored enemy gets an award
+        let ev = parse_hud_message(
+            "EnemyTab (Панцирь-С1) получил \"Спасатель танков: x1\"",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&ev, &db, t0, 15, 90);
+        // Unknown alignment -> hidden when nickname is set
+        assert_eq!(tracker.build_roster_counters().alive_enemies, 0);
+
+        // Tab scan confirms EnemyTab is on enemy team & alive!
+        tracker.sync_tab_roster(&[], &[], &["EnemyTab".to_string()], &[], t0 + Duration::from_secs(2));
+        assert_eq!(tracker.build_roster_counters().alive_enemies, 1);
+
+        // Later Tab scan sees EnemyTab eliminated (dimmed gray)
+        tracker.sync_tab_roster(&[], &[], &[], &["EnemyTab".to_string()], t0 + Duration::from_secs(10));
+        let c = tracker.build_roster_counters();
+        assert_eq!(c.alive_enemies, 0);
+        assert_eq!(c.eliminated_enemies, 1);
     }
 }

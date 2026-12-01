@@ -1,4 +1,4 @@
-use crate::domain::match_tracker::EnemyDisplayRow;
+use crate::domain::match_tracker::{EnemyDisplayRow, RosterCounters};
 use crate::domain::stats_tracker::{MatchPersonalStats, SessionAggregateStats};
 use crate::domain::tactical_advisor::TacticalSnapshot;
 
@@ -31,5 +31,6 @@ pub struct OverlaySnapshot {
     pub match_stats: MatchPersonalStats,
     pub session_stats: SessionAggregateStats,
     pub enemies: Vec<EnemyDisplayRow>,
+    pub roster_counters: RosterCounters,
     pub tactical: TacticalSnapshot,
 }

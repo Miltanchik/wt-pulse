@@ -105,6 +105,10 @@ pub struct LocalePatterns {
     pub ai_killed_prefixes: Vec<String>,
     #[serde(default)]
     pub capture_keywords: Vec<String>,
+    #[serde(default)]
+    pub disconnect_suffixes: Vec<String>,
+    #[serde(default)]
+    pub award_verbs: Vec<String>,
 }
 
 impl Default for LocalePatterns {
@@ -123,6 +127,8 @@ impl LocalePatterns {
         merge_vec(&mut self.self_death_suffixes, &builtin.self_death_suffixes);
         merge_vec(&mut self.ai_killed_prefixes, &builtin.ai_killed_prefixes);
         merge_vec(&mut self.capture_keywords, &builtin.capture_keywords);
+        merge_vec(&mut self.disconnect_suffixes, &builtin.disconnect_suffixes);
+        merge_vec(&mut self.award_verbs, &builtin.award_verbs);
     }
 }
 

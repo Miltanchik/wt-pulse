@@ -391,10 +391,11 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
 
         WM_APP_SNAPSHOT_UPDATED => {
-            // Re-verify foreground lazily without spamming SetWindowPos!
+            // Re-verify foreground lazily without spamming SetWindowPos or double-rendering on show!
+            let was_shown = st.window_currently_shown;
             st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
             st.sync_visibility_and_interactivity(false);
-            if st.window_currently_shown {
+            if st.window_currently_shown && was_shown {
                 st.render_now();
             }
             return LRESULT(0);

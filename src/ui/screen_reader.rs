@@ -1,4 +1,6 @@
+use crate::domain::parser::normalize_player_identity;
 use crate::domain::tactical_advisor::{SpawnScreenObservation, TabScoreboardObservation};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use windows::core::HSTRING;
 use windows::Globalization::Language;
@@ -211,10 +213,11 @@ impl WtScreenReader {
         let half_w = board.width / 2;
 
         let mut obs = TabScoreboardObservation::default();
-        let mut alive_enemies = 0usize;
+        let mut seen_ally_keys: HashSet<String> = HashSet::with_capacity(20);
+        let mut seen_enemy_keys: HashSet<String> = HashSet::with_capacity(20);
         let mut saw_any_player_row = false;
 
-        // Left half: Allies (focus on the player-name column ~12%..62% of left half)
+        // Left half: Allies (focus on the player-name column ~10%..66% of left half)
         if let Some(ally_col) = board.crop(
             (half_w * 10) / 100,
             0,
@@ -224,9 +227,15 @@ impl WtScreenReader {
             if let Some(lines) = self.recognize_lines(&ally_col) {
                 for line in &lines {
                     if let Some(nick) = filter_scoreboard_nickname(&line.text) {
+                        let key = normalize_player_identity(&nick);
+                        if key.is_empty() || !seen_ally_keys.insert(key) {
+                            continue;
+                        }
                         saw_any_player_row = true;
                         if is_dimmed_eliminated_text(&ally_col, line) {
                             obs.eliminated_allies.push(nick);
+                        } else {
+                            obs.alive_ally_names.push(nick);
                         }
                     }
                 }
@@ -243,11 +252,15 @@ impl WtScreenReader {
             if let Some(lines) = self.recognize_lines(&enemy_col) {
                 for line in &lines {
                     if let Some(nick) = filter_scoreboard_nickname(&line.text) {
+                        let key = normalize_player_identity(&nick);
+                        if key.is_empty() || !seen_enemy_keys.insert(key) {
+                            continue;
+                        }
                         saw_any_player_row = true;
                         if is_dimmed_eliminated_text(&enemy_col, line) {
                             obs.eliminated_enemies.push(nick);
                         } else {
-                            alive_enemies += 1;
+                            obs.alive_enemy_names.push(nick);
                         }
                     }
                 }
@@ -257,7 +270,7 @@ impl WtScreenReader {
         if !saw_any_player_row {
             return None;
         }
-        obs.alive_enemies_seen = Some(alive_enemies);
+        obs.alive_enemies_seen = Some(obs.alive_enemy_names.len());
         Some(obs)
     }
 
@@ -689,7 +702,20 @@ fn filter_scoreboard_nickname(raw: &str) -> Option<String> {
         "миссия",
         "mission",
     ];
-    if HEADER_WORDS.iter().any(|h| lc == *h) {
+    const HEADER_PHRASES: &[&str] = &[
+        "очки миссии",
+        "очки возрождения",
+        "боевой рейтинг",
+        "время боя",
+        "выход в ангар",
+        "battle rating",
+        "mission score",
+        "spawn points",
+        "return to hangar",
+    ];
+    if HEADER_WORDS.iter().any(|h| lc == *h)
+        || HEADER_PHRASES.iter().any(|p| lc.contains(p))
+    {
         return None;
     }
     Some(trimmed.to_string())

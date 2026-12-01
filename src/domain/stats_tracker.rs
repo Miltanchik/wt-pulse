@@ -1,4 +1,4 @@
-use crate::config::vehicle_db::{ScoringRules, TacticalDatabase};
+use crate::config::vehicle_db::{normalize_vehicle_key, ScoringRules, TacticalDatabase};
 use crate::config::AppConfig;
 use crate::domain::parser::{normalize_player_identity, CombatEvent};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,9 @@ const SESSION_SCHEMA_VERSION: u32 = 1;
 /// If the app restarts mid-battle with the exact same map/mission fingerprint within 30 minutes,
 /// do not double-count the same battle as a second match.
 const MID_MATCH_RESUME_WINDOW_SECS: u64 = 30 * 60;
+/// Deduplication window for War Thunder emitting both `SelfDeath` (bail-out/crash) and `Kill`
+/// for the exact same player vehicle death.
+const SELF_DEATH_DEDUP_SECS: u64 = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct MatchPersonalStats {
@@ -67,6 +70,8 @@ pub struct PersistedSession {
     pub stats: SessionAggregateStats,
     pub active_match_fingerprint: Option<String>,
     pub active_match_started_unix: u64,
+    pub last_synced_evt_id: u32,
+    pub last_synced_dmg_id: u32,
     pub updated_at_unix: u64,
 }
 
@@ -77,6 +82,8 @@ impl Default for PersistedSession {
             stats: SessionAggregateStats::default(),
             active_match_fingerprint: None,
             active_match_started_unix: 0,
+            last_synced_evt_id: 0,
+            last_synced_dmg_id: 0,
             updated_at_unix: 0,
         }
     }
@@ -138,9 +145,13 @@ pub struct StatsTracker {
     pub session: SessionAggregateStats,
     /// Enemies critically hit / set afire by player -> timestamp (for fallback Assist attribution)
     damaged_targets: HashMap<String, Instant>,
+    /// Recent local player death `(timestamp, normalized_vehicle)` to deduplicate `SelfDeath` + `Kill`
+    last_self_death: Option<(Instant, String)>,
     active_match_id: Option<String>,
     active_match_fingerprint: Option<String>,
     active_match_started_unix: u64,
+    last_synced_evt_id: u32,
+    last_synced_dmg_id: u32,
     match_counted_in_session: bool,
     outcome_recorded_in_session: bool,
     storage_path: Option<PathBuf>,
@@ -162,9 +173,12 @@ impl StatsTracker {
             current: MatchPersonalStats::default(),
             session: persisted.stats,
             damaged_targets: HashMap::with_capacity(16),
+            last_self_death: None,
             active_match_id: None,
             active_match_fingerprint: persisted.active_match_fingerprint,
             active_match_started_unix: persisted.active_match_started_unix,
+            last_synced_evt_id: persisted.last_synced_evt_id,
+            last_synced_dmg_id: persisted.last_synced_dmg_id,
             match_counted_in_session: false,
             outcome_recorded_in_session: false,
             storage_path,
@@ -173,6 +187,11 @@ impl StatsTracker {
 
     pub fn set_player_nickname(&mut self, raw_nick: &str) {
         self.my_canonical_nick = normalize_player_identity(raw_nick);
+    }
+
+    pub fn update_synced_cursors(&mut self, evt_id: u32, dmg_id: u32) {
+        self.last_synced_evt_id = evt_id;
+        self.last_synced_dmg_id = dmg_id;
     }
 
     pub fn persist_now(&self) {
@@ -184,6 +203,8 @@ impl StatsTracker {
             stats: self.session,
             active_match_fingerprint: self.active_match_fingerprint.clone(),
             active_match_started_unix: self.active_match_started_unix,
+            last_synced_evt_id: self.last_synced_evt_id,
+            last_synced_dmg_id: self.last_synced_dmg_id,
             updated_at_unix: current_unix_secs(),
         };
         let _ = payload.save_to_path(path);
@@ -192,14 +213,30 @@ impl StatsTracker {
     /// Called strictly ONCE when the match state machine transitions `in_match: false -> true`.
     /// Resets current match K/D/A to 0 while accumulating Session Stats.
     /// Avoids double-counting if WT Pulse restarted in the middle of the exact same battle.
-    pub fn begin_new_match(&mut self, match_id: String, fingerprint: String, now_unix: u64) {
+    /// Returns `Some((last_evt_id, last_dmg_id))` when resuming an ongoing match so the poller
+    /// can skip already-persisted events instead of double-counting them into session stats.
+    pub fn begin_new_match(
+        &mut self,
+        match_id: String,
+        fingerprint: String,
+        now_unix: u64,
+    ) -> Option<(u32, u32)> {
         let resuming_same_match = !fingerprint.is_empty()
             && self.active_match_fingerprint.as_deref() == Some(fingerprint.as_str())
             && now_unix.saturating_sub(self.active_match_started_unix)
                 <= MID_MATCH_RESUME_WINDOW_SECS;
 
+        let resumed_cursors = if resuming_same_match
+            && (self.last_synced_evt_id > 0 || self.last_synced_dmg_id > 0)
+        {
+            Some((self.last_synced_evt_id, self.last_synced_dmg_id))
+        } else {
+            None
+        };
+
         self.current = MatchPersonalStats::default();
         self.damaged_targets.clear();
+        self.last_self_death = None;
         self.active_match_id = Some(match_id);
         self.outcome_recorded_in_session = false;
         self.match_counted_in_session = true;
@@ -212,9 +249,12 @@ impl StatsTracker {
                 Some(fingerprint)
             };
             self.active_match_started_unix = now_unix;
+            self.last_synced_evt_id = 0;
+            self.last_synced_dmg_id = 0;
         }
 
         self.persist_now();
+        resumed_cursors
     }
 
     /// Called strictly AFTER the debounced exit transition `in_match: true -> false`.
@@ -222,9 +262,12 @@ impl StatsTracker {
     pub fn end_current_match(&mut self) {
         self.current = MatchPersonalStats::default();
         self.damaged_targets.clear();
+        self.last_self_death = None;
         self.active_match_id = None;
         self.active_match_fingerprint = None;
         self.active_match_started_unix = 0;
+        self.last_synced_evt_id = 0;
+        self.last_synced_dmg_id = 0;
         self.match_counted_in_session = false;
         self.outcome_recorded_in_session = false;
         self.persist_now();
@@ -250,8 +293,9 @@ impl StatsTracker {
     /// Zeroes all session counters and immediately syncs to `session.json`.
     pub fn reset_session(&mut self, currently_in_match: bool) {
         self.session = SessionAggregateStats::default();
-        // If reset while already mid-match, keep match_counted_in_session=true so the ongoing
-        // battle does not spuriously add +1 later, while future kills/deaths/assists still sync.
+        if currently_in_match {
+            self.session.matches_played = 1;
+        }
         self.match_counted_in_session = currently_in_match;
         self.outcome_recorded_in_session = false;
         self.persist_now();
@@ -264,6 +308,32 @@ impl StatsTracker {
 
     fn is_me(&self, canonical_key: &str) -> bool {
         !self.my_canonical_nick.is_empty() && canonical_key == self.my_canonical_nick
+    }
+
+    /// Records a local player death with 3-second same-vehicle deduplication so War Thunder
+    /// emitting both `SelfDeath` (`покинул самолёт`) and `Kill` (`сбил`) counts strictly once.
+    fn record_own_death(&mut self, vehicle: &str, now: Instant, award_death_pts: u32) {
+        let veh_key = normalize_vehicle_key(vehicle);
+        let is_duplicate = self
+            .last_self_death
+            .as_ref()
+            .map(|(ts, prev_veh)| {
+                now.duration_since(*ts) <= Duration::from_secs(SELF_DEATH_DEDUP_SECS)
+                    && (prev_veh == &veh_key || prev_veh.is_empty() || veh_key.is_empty())
+            })
+            .unwrap_or(false);
+
+        if is_duplicate {
+            return;
+        }
+
+        self.last_self_death = Some((now, veh_key));
+        self.current.deaths = self.current.deaths.saturating_add(1);
+        self.session.total_deaths = self.session.total_deaths.saturating_add(1);
+        if award_death_pts > 0 {
+            self.current.estimated_score =
+                self.current.estimated_score.saturating_add(award_death_pts);
+        }
     }
 
     /// Ingests a combat event for the player regardless of vehicle class (tank, plane, heli, SPAA, naval).
@@ -301,10 +371,7 @@ impl StatsTracker {
                     };
                     self.current.estimated_score = self.current.estimated_score.saturating_add(pts);
                 } else if self.is_me(&victim.canonical_key) {
-                    self.current.deaths = self.current.deaths.saturating_add(1);
-                    self.session.total_deaths = self.session.total_deaths.saturating_add(1);
-                    self.current.estimated_score =
-                        self.current.estimated_score.saturating_add(rules.death_points);
+                    self.record_own_death(&victim.vehicle, now, rules.death_points);
                 } else if self.damaged_targets.remove(&victim.canonical_key).is_some() {
                     // Fallback Assist: ally finished off an enemy we crit/burned within assist window
                     self.current.assists = self.current.assists.saturating_add(1);
@@ -349,8 +416,7 @@ impl StatsTracker {
             }
             CombatEvent::SelfDeath { victim, .. } => {
                 if self.is_me(&victim.canonical_key) {
-                    self.current.deaths = self.current.deaths.saturating_add(1);
-                    self.session.total_deaths = self.session.total_deaths.saturating_add(1);
+                    self.record_own_death(&victim.vehicle, now, 0);
                 } else if self.damaged_targets.remove(&victim.canonical_key).is_some() {
                     // Enemy crashed/bailed out within window after our critical hit
                     self.current.assists = self.current.assists.saturating_add(1);
@@ -366,7 +432,9 @@ impl StatsTracker {
                     self.current.estimated_score = self.current.estimated_score.saturating_add(200);
                 }
             }
-            CombatEvent::ZoneCapture { actor: None, .. } => {}
+            CombatEvent::ZoneCapture { actor: None, .. }
+            | CombatEvent::PlayerSpottedAlive { .. }
+            | CombatEvent::PlayerDisconnected { .. } => {}
         }
 
         if self.session != before_session {
@@ -504,6 +572,8 @@ mod tests {
         {
             let mut tracker = StatsTracker::with_storage_path("Miltunya", Some(session_path.clone()));
             tracker.begin_new_match("gen5@1000".to_string(), "gen5:abc".to_string(), 1000);
+            tracker.update_synced_cursors(12, 85);
+            tracker.persist_now();
             assert_eq!(tracker.session.matches_played, 1);
             // App closes WITHOUT end_current_match()
         }
@@ -511,17 +581,59 @@ mod tests {
         {
             let mut tracker = StatsTracker::with_storage_path("Miltunya", Some(session_path.clone()));
             // App reopens 120 seconds later in the SAME match (same fingerprint)
-            tracker.begin_new_match("gen5@1120".to_string(), "gen5:abc".to_string(), 1120);
+            let resumed =
+                tracker.begin_new_match("gen5@1120".to_string(), "gen5:abc".to_string(), 1120);
             assert_eq!(tracker.session.matches_played, 1);
+            assert_eq!(resumed, Some((12, 85)));
 
             // Exiting to hangar clears active fingerprint
             tracker.end_current_match();
 
-            // Next match MUST increment to 2
-            tracker.begin_new_match("gen6@1500".to_string(), "gen6:def".to_string(), 1500);
+            // Next match MUST increment to 2 and return None (fresh cursors)
+            let next_resumed =
+                tracker.begin_new_match("gen6@1500".to_string(), "gen6:def".to_string(), 1500);
             assert_eq!(tracker.session.matches_played, 2);
+            assert_eq!(next_resumed, None);
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn deduplicates_rapid_self_death_and_kill_for_same_vehicle() {
+        let db = TacticalDatabase::load();
+        let mut tracker = StatsTracker::with_storage_path("Miltunya", None);
+        let t0 = Instant::now();
+        tracker.begin_new_match("gen9@100".to_string(), "gen9:xyz".to_string(), 100);
+
+        let bail = parse_hud_message(
+            "=EREST= Miltunya (Су-25СМ3) покинул самолёт.",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        let credit_kill = parse_hud_message(
+            "EnemyAce (F-16C) сбил =EREST= Miltunya (Су-25СМ3)",
+            true,
+            &db.locale,
+        )
+        .unwrap();
+
+        tracker.ingest_event(&bail, &db, t0);
+        tracker.ingest_event(&credit_kill, &db, t0 + Duration::from_secs(2));
+
+        assert_eq!(tracker.current.deaths, 1);
+        assert_eq!(tracker.session.total_deaths, 1);
+
+        // Next death in a new vehicle 20s later MUST count as death #2
+        let death2 = parse_hud_message(
+            "=EREST= Miltunya (Т-80БВМ) сгорел.",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&death2, &db, t0 + Duration::from_secs(20));
+        assert_eq!(tracker.current.deaths, 2);
+        assert_eq!(tracker.session.total_deaths, 2);
     }
 }

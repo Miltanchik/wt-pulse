@@ -77,6 +77,8 @@ pub struct SpawnScreenObservation {
 pub struct TabScoreboardObservation {
     pub eliminated_enemies: Vec<String>,
     pub eliminated_allies: Vec<String>,
+    pub alive_enemy_names: Vec<String>,
+    pub alive_ally_names: Vec<String>,
     pub alive_enemies_seen: Option<usize>,
 }
 
@@ -332,8 +334,22 @@ impl TacticalAdvisor {
     }
 
     /// Merges eliminated players scanned from the Tab scoreboard (deduplicated, never wipes mid-match).
+    /// Also un-eliminates any player confirmed bright/alive on a newer Tab scan (e.g. respawned after spawn screen).
     pub fn apply_tab_observation(&mut self, obs: TabScoreboardObservation) {
         self.tab_seen = true;
+
+        for alive_e in &obs.alive_enemy_names {
+            let key = normalize_player_identity(alive_e);
+            if !key.is_empty() {
+                self.remove_eliminated_enemy_key(&key);
+            }
+        }
+        for alive_a in &obs.alive_ally_names {
+            let key = normalize_player_identity(alive_a);
+            if !key.is_empty() {
+                self.remove_eliminated_ally_key(&key);
+            }
+        }
 
         for enemy in obs.eliminated_enemies {
             let clean = enemy.trim();
@@ -353,6 +369,52 @@ impl TacticalAdvisor {
 
         if let Some(alive) = obs.alive_enemies_seen {
             self.alive_enemies_from_tab = Some(alive);
+        }
+    }
+
+    /// Synchronizes players confirmed disconnected via `/hudmsg` into the eliminated lists
+    /// even if the user hasn't opened the Tab scoreboard yet.
+    pub fn sync_disconnected_players(
+        &mut self,
+        disconnected_enemies: &[String],
+        disconnected_allies: &[String],
+    ) {
+        for enemy in disconnected_enemies {
+            let clean = enemy.trim();
+            let key = normalize_player_identity(clean);
+            if !key.is_empty() && self.eliminated_enemy_keys.insert(key) {
+                self.eliminated_enemies.push(clean.to_string());
+            }
+        }
+        for ally in disconnected_allies {
+            let clean = ally.trim();
+            let key = normalize_player_identity(clean);
+            if !key.is_empty() && self.eliminated_ally_keys.insert(key) {
+                self.eliminated_allies.push(clean.to_string());
+            }
+        }
+    }
+
+    /// Removes a player from eliminated lists if `/hudmsg` confirms they respawned and acted in combat.
+    pub fn mark_player_alive(&mut self, canonical_key: &str) {
+        if canonical_key.is_empty() {
+            return;
+        }
+        self.remove_eliminated_enemy_key(canonical_key);
+        self.remove_eliminated_ally_key(canonical_key);
+    }
+
+    fn remove_eliminated_enemy_key(&mut self, key: &str) {
+        if self.eliminated_enemy_keys.remove(key) {
+            self.eliminated_enemies
+                .retain(|name| normalize_player_identity(name) != key);
+        }
+    }
+
+    fn remove_eliminated_ally_key(&mut self, key: &str) {
+        if self.eliminated_ally_keys.remove(key) {
+            self.eliminated_allies
+                .retain(|name| normalize_player_identity(name) != key);
         }
     }
 
@@ -886,17 +948,26 @@ mod tests {
         let snap_cls = adv.build_snapshot(&ldb);
         assert!(snap_cls.price_modifiers_line.contains("Штраф за класс"));
 
-        // Tab eliminated deduplication
+        // Tab eliminated deduplication + un-elimination on respawn + HUD disconnect sync
         adv.apply_tab_observation(TabScoreboardObservation {
             eliminated_enemies: vec!["EnemyOne".into(), "enemyone".into(), "EnemyTwo".into()],
             eliminated_allies: vec!["AllyA".into()],
             alive_enemies_seen: Some(2),
+            ..Default::default()
         });
         let snap_tab = adv.build_snapshot(&ldb);
         assert!(snap_tab.tab_seen);
         assert_eq!(snap_tab.eliminated_enemies.len(), 2);
         assert_eq!(snap_tab.eliminated_allies.len(), 1);
         assert_eq!(snap_tab.alive_enemies_estimate, Some(2));
+
+        // EnemyOne respawns and appears alive in HUD -> removed from eliminated list
+        adv.mark_player_alive("enemyone");
+        assert_eq!(adv.build_snapshot(&ldb).eliminated_enemies.len(), 1);
+
+        // Disconnected enemy syncs cleanly without duplicates
+        adv.sync_disconnected_players(&["EnemyTwo".into(), "EnemyThree".into()], &[]);
+        assert_eq!(adv.build_snapshot(&ldb).eliminated_enemies.len(), 2);
 
         // Manual reset clears ONLY match memory, NOT loadout_db!
         let msg = adv.reset_match_memory();

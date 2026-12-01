@@ -31,6 +31,13 @@ pub enum MatchTransition {
         fingerprint: String,
         entered_at_unix: u64,
     },
+    /// Rapid transition from one match directly into another (`map_generation` changed without a 7s hangar gap)
+    SwitchedMatch {
+        prev_outcome: Option<MatchOutcome>,
+        match_id: String,
+        fingerprint: String,
+        entered_at_unix: u64,
+    },
     OutcomeRecorded(MatchOutcome),
     ExitedMatch {
         outcome: Option<MatchOutcome>,
@@ -44,12 +51,14 @@ pub enum MatchTransition {
 /// - Hangar, loading screens, and Test Drive (Пробный выезд) are excluded.
 /// - While `in_match == true`, vehicle switches (tank ↔ plane ↔ heli ↔ SPAA), deaths, respawns,
 ///   spectator mode, `hudmsg` hiccups, and short (< 7s) API timeouts NEVER reset or split the match.
+/// - Rapid back-to-back battles with a new `map_generation` cleanly trigger `SwitchedMatch`.
 /// - Exiting a match (`in_match: true -> false`) requires `EXIT_DEBOUNCE_SECS` (7s) continuously
 ///   in Hangar or with API unreachable.
 pub struct MatchStateMachine {
     in_match: bool,
     active_match_id: Option<String>,
     active_match_fingerprint: Option<String>,
+    active_map_generation: Option<u64>,
     inactive_since: Option<Instant>,
     last_reachable_at: Option<Instant>,
     non_battle_connection: ConnectionState,
@@ -71,6 +80,7 @@ impl MatchStateMachine {
             in_match: false,
             active_match_id: None,
             active_match_fingerprint: None,
+            active_map_generation: None,
             inactive_since: None,
             last_reachable_at: None,
             non_battle_connection: ConnectionState::GameOffline,
@@ -136,6 +146,14 @@ impl MatchStateMachine {
                         self.record_candidate_player(&a.canonical_key, my_canonical_nick);
                     }
                 }
+                CombatEvent::PlayerSpottedAlive { actor, .. } => {
+                    self.candidate_has_combat_event = true;
+                    self.record_candidate_player(&actor.canonical_key, my_canonical_nick);
+                }
+                CombatEvent::PlayerDisconnected { canonical_key, .. } => {
+                    self.candidate_has_combat_event = true;
+                    self.record_candidate_player(canonical_key, my_canonical_nick);
+                }
             }
         }
     }
@@ -182,6 +200,46 @@ impl MatchStateMachine {
                     // Already in a confirmed match: cancel any pending exit debounce.
                     // Never break match on vehicle change, respawn, spectator (`state_valid=false`),
                     // or mission finish screen (wait for 7s debounced return to Hangar).
+                    // HOWEVER, if `map_generation` genuinely changed to a new valid real battle
+                    // (e.g. player queued into a new match faster than 7s), switch cleanly!
+                    let new_gen = map_info.map_generation.filter(|&g| g > 0);
+                    let gen_changed = match (self.active_map_generation, new_gen) {
+                        (Some(old_g), Some(ng)) => old_g != ng,
+                        _ => false,
+                    };
+
+                    if gen_changed && !explicit_test_drive {
+                        let mission_status = mission
+                            .as_ref()
+                            .map(|m| m.normalized_status())
+                            .unwrap_or_default();
+                        let has_real_obj = mission
+                            .as_ref()
+                            .map(|m| m.has_real_objectives())
+                            .unwrap_or(false);
+                        if mission_status == "running" && (has_real_obj || state_valid) {
+                            let prev_outcome = if !self.outcome_emitted_for_match {
+                                outcome
+                            } else {
+                                None
+                            };
+                            let fingerprint = build_match_fingerprint(&map_info, mission.as_ref());
+                            let match_id = format!("{}@{}", fingerprint, now_unix);
+                            self.active_match_id = Some(match_id.clone());
+                            self.active_match_fingerprint = Some(fingerprint.clone());
+                            self.active_map_generation = new_gen;
+                            self.inactive_since = None;
+                            self.outcome_emitted_for_match = false;
+                            self.clear_candidate();
+                            return MatchTransition::SwitchedMatch {
+                                prev_outcome,
+                                match_id,
+                                fingerprint,
+                                entered_at_unix: now_unix,
+                            };
+                        }
+                    }
+
                     self.inactive_since = None;
                     if let Some(out) = outcome {
                         if !self.outcome_emitted_for_match {
@@ -230,6 +288,7 @@ impl MatchStateMachine {
                     self.in_match = true;
                     self.active_match_id = Some(match_id.clone());
                     self.active_match_fingerprint = Some(fingerprint.clone());
+                    self.active_map_generation = map_info.map_generation.filter(|&g| g > 0);
                     self.inactive_since = None;
                     self.outcome_emitted_for_match = false;
                     self.clear_candidate();
@@ -285,6 +344,7 @@ impl MatchStateMachine {
             self.in_match = false;
             self.active_match_id = None;
             self.active_match_fingerprint = None;
+            self.active_map_generation = None;
             self.inactive_since = None;
             self.outcome_emitted_for_match = false;
             self.clear_candidate();
@@ -590,6 +650,49 @@ mod tests {
             3000,
         );
         assert!(matches!(tr, MatchTransition::EnteredMatch { .. }));
+        assert!(sm.in_match());
+    }
+
+    #[test]
+    fn detects_rapid_back_to_back_match_switch_on_new_map_generation() {
+        let mut sm = MatchStateMachine::new();
+        let t0 = Instant::now();
+
+        let tr1 = sm.update(
+            ApiProbeResult::Reachable {
+                map_info: valid_map(20, [-2000.0, -2000.0], [2000.0, 2000.0]),
+                mission: Some(real_battle_mission("running")),
+                state_valid: true,
+            },
+            t0,
+            4000,
+        );
+        assert!(matches!(tr1, MatchTransition::EnteredMatch { .. }));
+
+        // Brief 2-second hangar visit (< 7s debounce), then immediately into map_generation 21
+        let _ = sm.update(
+            ApiProbeResult::Reachable {
+                map_info: MapInfoResponse {
+                    valid: false,
+                    ..Default::default()
+                },
+                mission: None,
+                state_valid: false,
+            },
+            t0 + Duration::from_secs(60),
+            4060,
+        );
+
+        let tr2 = sm.update(
+            ApiProbeResult::Reachable {
+                map_info: valid_map(21, [-2000.0, -2000.0], [2000.0, 2000.0]),
+                mission: Some(real_battle_mission("running")),
+                state_valid: true,
+            },
+            t0 + Duration::from_secs(62),
+            4062,
+        );
+        assert!(matches!(tr2, MatchTransition::SwitchedMatch { .. }));
         assert!(sm.in_match());
     }
 }

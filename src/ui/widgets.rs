@@ -498,10 +498,24 @@ fn draw_enemy_roster_widget(
     // Strictly clip all inner content inside widget bounds so text/rows can never overflow
     r.push_clip(card);
 
-    let alive_cnt = enemies.iter().filter(|e| e.alive && !e.is_ally).count();
-    let dead_cnt = enemies.iter().filter(|e| !e.alive && !e.is_ally).count();
+    let rc = &p.snap.roster_counters;
+    let header_stats = if rc.eliminated_enemies > 0 {
+        format!(
+            "Живы: {} · Уничт.: {} · Выб.: {}",
+            rc.alive_enemies, rc.destroyed_enemy_vehicles, rc.eliminated_enemies
+        )
+    } else {
+        format!(
+            "Живы: {}  ·  Уничт.: {}",
+            rc.alive_enemies, rc.destroyed_enemy_vehicles
+        )
+    };
 
-    let count_w = 148.0 * s;
+    let count_w = if rc.eliminated_enemies > 0 {
+        208.0 * s
+    } else {
+        156.0 * s
+    };
     r.draw_text_shadowed(
         "ТЕХНИКА ПРОТИВНИКА",
         &r.styles.header,
@@ -510,7 +524,7 @@ fn draw_enemy_roster_widget(
         0,
     );
     r.draw_text_shadowed(
-        &format!("Живы: {}  ·  Уничт.: {}", alive_cnt, dead_cnt),
+        &header_stats,
         &r.styles.metric_lbl,
         rect(x + w - pad_x - count_w, y + 1.0 * s, count_w, header_h - 2.0 * s),
         rgba(176, 190, 210, 0.92),
@@ -948,30 +962,30 @@ fn draw_tactical_widget(
     draw_kv("Итог:", outcome_txt, outcome_col, true, cy);
     cy += line_h;
 
-    // 7. Выбывшие игроки (Tab)
-    let tab_str = if !tac.tab_seen {
+    // 7. Выбывшие игроки (HUD отключения + Tab)
+    let has_elim_data = tac.tab_seen
+        || !tac.eliminated_enemies.is_empty()
+        || !tac.eliminated_allies.is_empty();
+    let tab_str = if !has_elim_data {
         "Нет данных (откройте Tab)".to_string()
-    } else {
-        let e_list = if tac.eliminated_enemies.is_empty() {
-            "—".to_string()
-        } else {
-            tac.eliminated_enemies.join(", ")
-        };
-        let a_list = if tac.eliminated_allies.is_empty() {
-            "—".to_string()
-        } else {
-            tac.eliminated_allies.join(", ")
-        };
+    } else if tac.eliminated_enemies.is_empty() && tac.eliminated_allies.is_empty() {
+        "Враги: 0 | Союзн.: 0".to_string()
+    } else if tac.eliminated_enemies.is_empty() {
         format!(
-            "Враги: {} ({}) | Союзн.: {} ({})",
-            tac.eliminated_enemies.len(),
-            e_list,
+            "Враги: 0 | Союзн.: {} ({})",
             tac.eliminated_allies.len(),
-            a_list
+            tac.eliminated_allies.join(", ")
+        )
+    } else {
+        format!(
+            "Враги: {} | Союзн.: {} — {}",
+            tac.eliminated_enemies.len(),
+            tac.eliminated_allies.len(),
+            tac.eliminated_enemies.join(", ")
         )
     };
     draw_kv(
-        "Выбывшие (Tab):",
+        "Выбывшие (HUD/Tab):",
         &tab_str,
         rgba(202, 212, 226, 0.92),
         false,
