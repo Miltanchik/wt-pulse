@@ -20,6 +20,7 @@ use crate::ui::widgets::{
     render_overlay_scene, FrameHitMap, HotkeyCaptureTarget, InteractiveControl, UiRenderParams,
     WidgetId,
 };
+use crate::updater::{UpdateManager, WM_APP_UPDATER_CHANGED, WM_APP_UPDATER_RESTART};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -73,6 +74,7 @@ pub struct AppWindowState {
     pub cfg: AppConfig,
     pub shared_snapshot: Arc<Mutex<OverlaySnapshot>>,
     pub worker_tx: Sender<WorkerCommand>,
+    pub updater: UpdateManager,
     pub hit_map: FrameHitMap,
 
     focus_hook: FocusHookGuard,
@@ -175,11 +177,13 @@ impl AppWindowState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let updater_snap = self.updater.snapshot();
 
         self.renderer.begin_frame();
         let params = UiRenderParams {
             cfg: &self.cfg,
             snap: &snap_clone,
+            updater: &updater_snap,
             unlocked: self.unlocked,
             first_run_modal: self.first_run_modal,
             nickname_focused: self.nickname_focused,
@@ -319,6 +323,7 @@ pub fn create_and_run_overlay(
             cfg: initial_cfg,
             shared_snapshot,
             worker_tx,
+            updater: UpdateManager::new(hwnd.0 as isize),
             hit_map: FrameHitMap::default(),
             focus_hook,
             fg_checker,
@@ -338,6 +343,10 @@ pub fn create_and_run_overlay(
         });
 
         state.sync_visibility_and_interactivity(start_interactive);
+
+        if !smoke_test_mode {
+            state.updater.trigger_one_time_startup_check();
+        }
 
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -398,6 +407,23 @@ unsafe extern "system" fn overlay_wnd_proc(
             if st.window_currently_shown && was_shown {
                 st.render_now();
             }
+            return LRESULT(0);
+        }
+
+        WM_APP_UPDATER_CHANGED => {
+            // Repaint ONLY when Settings panel is open — zero frame impact during gameplay!
+            if st.unlocked && st.window_currently_shown {
+                st.render_now();
+            }
+            return LRESULT(0);
+        }
+
+        WM_APP_UPDATER_RESTART => {
+            // Cleanly persist config & session before exiting so the installer can relaunch the updated app.
+            if st.config_dirty {
+                st.save_config_async();
+            }
+            let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
 
@@ -634,6 +660,17 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     InteractiveControl::OpenDataFolderBtn => {
                         open_data_folder_in_explorer();
+                    }
+                    InteractiveControl::CheckUpdatesBtn => {
+                        st.updater.check_for_updates_async();
+                        st.render_now();
+                    }
+                    InteractiveControl::InstallUpdateBtn => {
+                        if st.config_dirty {
+                            st.save_config_async();
+                        }
+                        st.updater.start_download_and_apply_async();
+                        st.render_now();
                     }
                     InteractiveControl::ExitAppBtn => {
                         let _ = DestroyWindow(hwnd);

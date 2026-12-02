@@ -3,6 +3,7 @@ use crate::config::vehicle_db::ThreatCategory;
 use crate::config::AppConfig;
 use crate::domain::state::{ConnectionState, OverlaySnapshot};
 use crate::ui::d2d_context::{rgba, D2DRenderer};
+use crate::updater::{UpdateCheckState, UpdateSnapshot};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub enum InteractiveControl {
     RebindLockHotkey,
     ReloadJsonBtn,
     OpenDataFolderBtn,
+    CheckUpdatesBtn,
+    InstallUpdateBtn,
     ExitAppBtn,
 }
 
@@ -99,6 +102,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
 pub struct UiRenderParams<'a> {
     pub cfg: &'a AppConfig,
     pub snap: &'a OverlaySnapshot,
+    pub updater: &'a UpdateSnapshot,
     pub unlocked: bool,
     pub first_run_modal: bool,
     pub nickname_focused: bool,
@@ -1032,7 +1036,13 @@ fn draw_settings_panel(
     hits: &mut FrameHitMap,
 ) {
     let w = (416.0 * s).min(sw - 16.0);
-    let h = (536.0 * s).min(sh - 16.0);
+    let update_block_h = match p.updater.state {
+        UpdateCheckState::Available => 98.0,
+        UpdateCheckState::Error => 78.0,
+        UpdateCheckState::Downloading | UpdateCheckState::Installing => 72.0,
+        _ => 64.0,
+    };
+    let h = ((546.0 + update_block_h) * s).min(sh - 16.0);
     let x = (p.cfg.pos_settings_panel.0 * sw).clamp(8.0, (sw - w - 8.0).max(8.0));
     let y = (p.cfg.pos_settings_panel.1 * sh).clamp(8.0, (sh - h - 8.0).max(8.0));
     let panel = rect(x, y, w, h);
@@ -1040,6 +1050,7 @@ fn draw_settings_panel(
     r.fill_round_rect(panel, 8.0, rgba(15, 19, 28, 0.96));
     r.stroke_round_rect(panel, 8.0, 1.4, rgba(76, 166, 255, 0.70));
     hits.widget_bounds.push((WidgetId::SettingsPanel, panel));
+    r.push_clip(panel);
 
     let pad = 14.0 * s;
     let mut cy = y + 10.0 * s;
@@ -1391,7 +1402,10 @@ fn draw_settings_panel(
         .push((InteractiveControl::ResetSessionBtn, reset_btn));
     cy += 30.0 * s;
 
-    // 7. Footer Buttons
+    // 7. Auto-Updater Section (isolated DynamicIsland-style update card)
+    cy += draw_update_block(r, x + pad, cy, w - 2.0 * pad, s, p.updater, hits) + 6.0 * s;
+
+    // 8. Footer Buttons
     let btn_gap = 6.0 * s;
     let btn_w = (w - 2.0 * pad - 2.0 * btn_gap) / 3.0;
     let footer_btns = [
@@ -1433,6 +1447,270 @@ fn draw_settings_panel(
             2,
         );
     }
+
+    r.pop_clip();
+}
+
+/// Renders the self-contained Updates card inside the Settings panel.
+fn draw_update_block(
+    r: &D2DRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    s: f32,
+    upd: &UpdateSnapshot,
+    hits: &mut FrameHitMap,
+) -> f32 {
+    let block_h = match upd.state {
+        UpdateCheckState::Available => 98.0 * s,
+        UpdateCheckState::Error => 78.0 * s,
+        UpdateCheckState::Downloading | UpdateCheckState::Installing => 72.0 * s,
+        _ => 64.0 * s,
+    };
+
+    let card = rect(x, y, w, block_h);
+    let border_col = match upd.state {
+        UpdateCheckState::Available => rgba(52, 211, 153, 0.72),
+        UpdateCheckState::Downloading | UpdateCheckState::Installing => rgba(76, 166, 255, 0.80),
+        UpdateCheckState::Error => rgba(255, 96, 86, 0.65),
+        _ => rgba(255, 255, 255, 0.14),
+    };
+    r.fill_round_rect(card, 5.5, rgba(9, 12, 18, 0.82));
+    r.stroke_round_rect(card, 5.5, 1.0, border_col);
+
+    let pad = 8.0 * s;
+    let inner_w = w - 2.0 * pad;
+    let mut cy = y + 5.0 * s;
+
+    // Header: Title + Current version
+    r.draw_text_shadowed(
+        "ОБНОВЛЕНИЯ ПРИЛОЖЕНИЯ",
+        &r.styles.badge,
+        rect(x + pad, cy, inner_w - 86.0 * s, 15.0 * s),
+        rgba(210, 222, 240, 0.96),
+        0,
+    );
+    r.draw_text_shadowed(
+        &format!("v{}", upd.current_version),
+        &r.styles.badge,
+        rect(x + w - pad - 82.0 * s, cy, 82.0 * s, 15.0 * s),
+        if upd.state == UpdateCheckState::Available {
+            rgba(110, 245, 155, 1.0)
+        } else {
+            rgba(148, 162, 184, 0.92)
+        },
+        1,
+    );
+    cy += 16.0 * s;
+
+    match upd.state {
+        UpdateCheckState::Idle => {
+            r.draw_text_shadowed(
+                "Проверка релизов GitHub вручную или при запуске",
+                &r.styles.metric_lbl,
+                rect(x + pad, cy, inner_w, 14.0 * s),
+                rgba(160, 174, 194, 0.92),
+                0,
+            );
+            cy += 16.0 * s;
+            let btn = rect(x + pad, cy, inner_w, 21.0 * s);
+            r.fill_round_rect(btn, 4.0, rgba(76, 166, 255, 0.18));
+            r.stroke_round_rect(btn, 4.0, 1.0, rgba(76, 166, 255, 0.72));
+            r.draw_text_shadowed(
+                "ПРОВЕРИТЬ ОБНОВЛЕНИЯ",
+                &r.styles.badge,
+                btn,
+                rgba(160, 218, 255, 1.0),
+                2,
+            );
+            hits.controls.push((InteractiveControl::CheckUpdatesBtn, btn));
+        }
+        UpdateCheckState::Checking => {
+            r.draw_text_shadowed(
+                "Проверка...",
+                &r.styles.small,
+                rect(x + pad, cy, inner_w, 16.0 * s),
+                rgba(120, 200, 255, 1.0),
+                0,
+            );
+            cy += 18.0 * s;
+            let btn = rect(x + pad, cy, inner_w, 19.0 * s);
+            r.fill_round_rect(btn, 4.0, rgba(255, 255, 255, 0.05));
+            r.stroke_round_rect(btn, 4.0, 1.0, rgba(255, 255, 255, 0.14));
+            r.draw_text_shadowed(
+                "ЗАПРОС К GITHUB RELEASES...",
+                &r.styles.badge_sm,
+                btn,
+                rgba(160, 175, 195, 0.85),
+                2,
+            );
+        }
+        UpdateCheckState::UpToDate => {
+            r.draw_text_shadowed(
+                "✓ Установлена последняя версия",
+                &r.styles.small,
+                rect(x + pad, cy, inner_w, 15.0 * s),
+                rgba(82, 232, 128, 1.0),
+                0,
+            );
+            cy += 17.0 * s;
+            let btn = rect(x + pad, cy, inner_w, 20.0 * s);
+            r.fill_round_rect(btn, 4.0, rgba(255, 255, 255, 0.07));
+            r.stroke_round_rect(btn, 4.0, 1.0, rgba(255, 255, 255, 0.22));
+            r.draw_text_shadowed(
+                "ПРОВЕРИТЬ ОБНОВЛЕНИЯ",
+                &r.styles.badge,
+                btn,
+                rgba(212, 224, 244, 0.96),
+                2,
+            );
+            hits.controls.push((InteractiveControl::CheckUpdatesBtn, btn));
+        }
+        UpdateCheckState::NoReleases => {
+            r.draw_text_shadowed(
+                "Релизы на GitHub пока не найдены",
+                &r.styles.small,
+                rect(x + pad, cy, inner_w, 15.0 * s),
+                rgba(255, 198, 72, 0.96),
+                0,
+            );
+            cy += 17.0 * s;
+            let btn = rect(x + pad, cy, inner_w, 20.0 * s);
+            r.fill_round_rect(btn, 4.0, rgba(255, 255, 255, 0.07));
+            r.stroke_round_rect(btn, 4.0, 1.0, rgba(255, 255, 255, 0.22));
+            r.draw_text_shadowed(
+                "ПРОВЕРИТЬ ОБНОВЛЕНИЯ",
+                &r.styles.badge,
+                btn,
+                rgba(212, 224, 244, 0.96),
+                2,
+            );
+            hits.controls.push((InteractiveControl::CheckUpdatesBtn, btn));
+        }
+        UpdateCheckState::Available => {
+            r.draw_text_shadowed(
+                &format!(
+                    "Доступна новая версия: v{} → v{}",
+                    upd.current_version, upd.latest_version
+                ),
+                &r.styles.small,
+                rect(x + pad, cy, inner_w, 15.0 * s),
+                rgba(98, 245, 156, 1.0),
+                0,
+            );
+            cy += 16.0 * s;
+
+            let notes = if upd.release_notes.is_empty() {
+                "Улучшения стабильности и синхронизации.".to_string()
+            } else {
+                upd.release_notes.clone()
+            };
+            r.draw_text_shadowed(
+                &notes,
+                &r.styles.body_wrap,
+                rect(x + pad, cy, inner_w, 30.0 * s),
+                rgba(196, 208, 226, 0.94),
+                0,
+            );
+            cy += 33.0 * s;
+
+            let gap = 6.0 * s;
+            let install_w = inner_w * 0.64;
+            let check_w = inner_w - install_w - gap;
+
+            let install_btn = rect(x + pad, cy, install_w, 22.0 * s);
+            r.fill_round_rect(install_btn, 4.0, rgba(48, 209, 88, 0.28));
+            r.stroke_round_rect(install_btn, 4.0, 1.2, rgba(56, 228, 108, 0.92));
+            r.draw_text_shadowed(
+                &format!("ОБНОВИТЬ ДО v{}", upd.latest_version),
+                &r.styles.badge,
+                install_btn,
+                rgba(128, 255, 162, 1.0),
+                2,
+            );
+            hits.controls
+                .push((InteractiveControl::InstallUpdateBtn, install_btn));
+
+            let recheck_btn = rect(x + pad + install_w + gap, cy, check_w, 22.0 * s);
+            r.fill_round_rect(recheck_btn, 4.0, rgba(255, 255, 255, 0.07));
+            r.stroke_round_rect(recheck_btn, 4.0, 1.0, rgba(255, 255, 255, 0.22));
+            r.draw_text_shadowed(
+                "ПРОВЕРИТЬ",
+                &r.styles.badge,
+                recheck_btn,
+                rgba(204, 218, 238, 0.95),
+                2,
+            );
+            hits.controls
+                .push((InteractiveControl::CheckUpdatesBtn, recheck_btn));
+        }
+        UpdateCheckState::Downloading | UpdateCheckState::Installing => {
+            let prog = upd.download_progress.clamp(0.02, 1.0);
+            let pct = (prog * 100.0).round() as u32;
+            let label = if upd.state == UpdateCheckState::Installing {
+                format!("Установка v{} и перезапуск...", upd.latest_version)
+            } else {
+                format!("Загрузка v{}... {}%", upd.latest_version, pct)
+            };
+            r.draw_text_shadowed(
+                &label,
+                &r.styles.small,
+                rect(x + pad, cy, inner_w, 16.0 * s),
+                rgba(120, 212, 255, 1.0),
+                0,
+            );
+            cy += 20.0 * s;
+
+            let bar_h = 8.0 * s;
+            let track = rect(x + pad, cy, inner_w, bar_h);
+            r.fill_round_rect(track, 4.0, rgba(255, 255, 255, 0.12));
+            let fill = rect(x + pad, cy, (inner_w * prog).max(bar_h), bar_h);
+            r.fill_round_rect(fill, 4.0, rgba(56, 200, 255, 0.96));
+            cy += bar_h + 4.0 * s;
+
+            r.draw_text_shadowed(
+                "Настройки и статистика сессии сохраняются автоматически.",
+                &r.styles.metric_lbl,
+                rect(x + pad, cy, inner_w, 13.0 * s),
+                rgba(154, 168, 188, 0.90),
+                0,
+            );
+        }
+        UpdateCheckState::Error => {
+            let err_txt = if upd.error_text.is_empty() {
+                "Не удалось проверить обновления.".to_string()
+            } else {
+                upd.error_text.clone()
+            };
+            r.draw_text_shadowed(
+                &err_txt,
+                &r.styles.body_wrap,
+                rect(x + pad, cy, inner_w, 28.0 * s),
+                rgba(255, 126, 118, 0.98),
+                0,
+            );
+            cy += 30.0 * s;
+
+            let (retry_ctrl, retry_lbl) = if upd.has_update && !upd.download_url.is_empty() {
+                (InteractiveControl::InstallUpdateBtn, "ПОВТОРИТЬ ЗАГРУЗКУ")
+            } else {
+                (InteractiveControl::CheckUpdatesBtn, "ПОВТОРИТЬ ПРОВЕРКУ")
+            };
+            let btn = rect(x + pad, cy, inner_w, 20.0 * s);
+            r.fill_round_rect(btn, 4.0, rgba(255, 96, 86, 0.20));
+            r.stroke_round_rect(btn, 4.0, 1.0, rgba(255, 110, 98, 0.72));
+            r.draw_text_shadowed(
+                retry_lbl,
+                &r.styles.badge,
+                btn,
+                rgba(255, 175, 168, 1.0),
+                2,
+            );
+            hits.controls.push((retry_ctrl, btn));
+        }
+    }
+
+    block_h
 }
 
 fn draw_slider_row(

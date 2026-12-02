@@ -5,6 +5,7 @@ mod config;
 mod domain;
 mod net;
 mod ui;
+mod updater;
 
 use crate::config::loadout_db::LoadoutDatabase;
 use crate::config::vehicle_db::{TacticalDatabase, ThreatCategory};
