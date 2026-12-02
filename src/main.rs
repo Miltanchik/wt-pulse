@@ -69,6 +69,7 @@ fn main() {
                 alive: true,
                 is_revenge_threat: true,
                 is_ally: false,
+                is_unconfirmed: false,
             },
             EnemyDisplayRow {
                 display_name: "DoomsdayPilot".to_string(),
@@ -78,6 +79,7 @@ fn main() {
                 alive: true,
                 is_revenge_threat: false,
                 is_ally: false,
+                is_unconfirmed: false,
             },
             EnemyDisplayRow {
                 display_name: "AntiAirMaster".to_string(),
@@ -87,6 +89,7 @@ fn main() {
                 alive: true,
                 is_revenge_threat: false,
                 is_ally: false,
+                is_unconfirmed: false,
             },
             EnemyDisplayRow {
                 display_name: "SkyRadar".to_string(),
@@ -96,6 +99,7 @@ fn main() {
                 alive: false,
                 is_revenge_threat: false,
                 is_ally: false,
+                is_unconfirmed: false,
             },
         ];
         initial_snap.tactical = TacticalSnapshot {

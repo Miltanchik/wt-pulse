@@ -20,6 +20,17 @@ pub struct HudLogItem {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct GameChatItem {
+    pub id: u32,
+    pub msg: String,
+    pub sender: String,
+    pub enemy: bool,
+    pub mode: String,
+    pub time: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct MapInfoResponse {
     pub valid: bool,
     pub map_generation: Option<u64>,

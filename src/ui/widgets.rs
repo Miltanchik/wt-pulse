@@ -586,11 +586,17 @@ fn draw_enemy_roster_widget(
         let ry = list_top + (vis_idx as f32) * row_stride;
         let row_rect = rect(x + pad_x, ry, w - 2.0 * pad_x, row_h);
 
-        // Gentle bottom-edge fade on the last visible row when more rows are hidden below
-        let row_fade = if below_hidden > 0 && vis_idx + 1 == visible_count {
+        // Gentle bottom-edge fade on the last visible row when more rows are hidden below,
+        // and slightly softer tint on unconfirmed early-match rows before IFF anchors.
+        let base_fade = if below_hidden > 0 && vis_idx + 1 == visible_count {
             0.76f32
         } else {
             1.0f32
+        };
+        let row_fade = if row.alive && !row.is_ally && row.is_unconfirmed {
+            base_fade * 0.86
+        } else {
+            base_fade
         };
 
         let (accent_col, pill_bg, pill_border, pill_fg, veh_col, class_label) = if !row.alive {
@@ -619,7 +625,7 @@ fn draw_enemy_roster_widget(
                     rgba(255, 82, 72, 0.78 * row_fade),
                     rgba(255, 125, 116, 1.0 * row_fade),
                     rgba(255, 96, 86, 1.0 * row_fade),
-                    "ЗСУ",
+                    if row.is_unconfirmed { "ЗСУ?" } else { "ЗСУ" },
                 ),
                 ThreatCategory::NukeCarrier => (
                     rgba(255, 168, 20, 1.0 * row_fade),
@@ -635,7 +641,7 @@ fn draw_enemy_roster_widget(
                     rgba(255, 168, 42, 0.76 * row_fade),
                     rgba(255, 196, 98, 1.0 * row_fade),
                     rgba(255, 166, 52, 1.0 * row_fade),
-                    "CAS",
+                    if row.is_unconfirmed { "CAS?" } else { "CAS" },
                 ),
                 ThreatCategory::AtgmHeli => (
                     rgba(255, 152, 24, 1.0 * row_fade),
@@ -643,7 +649,7 @@ fn draw_enemy_roster_widget(
                     rgba(255, 174, 62, 0.74 * row_fade),
                     rgba(255, 202, 108, 1.0 * row_fade),
                     rgba(255, 172, 68, 1.0 * row_fade),
-                    "ПТУР",
+                    if row.is_unconfirmed { "ПТУР?" } else { "ПТУР" },
                 ),
                 ThreatCategory::StandardAir => (
                     rgba(90, 205, 255, 0.96 * row_fade),
@@ -651,7 +657,7 @@ fn draw_enemy_roster_widget(
                     rgba(110, 215, 255, 0.56 * row_fade),
                     rgba(176, 232, 255, 0.98 * row_fade),
                     rgba(178, 232, 255, 0.98 * row_fade),
-                    "АВИА",
+                    if row.is_unconfirmed { "АВИА?" } else { "АВИА" },
                 ),
                 ThreatCategory::Ground => (
                     rgba(165, 178, 196, 0.72 * row_fade),
@@ -659,7 +665,7 @@ fn draw_enemy_roster_widget(
                     rgba(165, 178, 196, 0.34 * row_fade),
                     rgba(196, 206, 222, 0.90 * row_fade),
                     rgba(244, 247, 252, 0.98 * row_fade),
-                    "БРОН",
+                    if row.is_unconfirmed { "БРОН?" } else { "БРОН" },
                 ),
             }
         };

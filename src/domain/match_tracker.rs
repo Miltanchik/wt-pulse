@@ -200,6 +200,9 @@ pub struct EnemyDisplayRow {
     pub alive: bool,
     pub is_revenge_threat: bool,
     pub is_ally: bool,
+    /// True when the player's bipartite component hasn't been anchored to a team yet
+    /// (shown immediately from Kill #1 and auto-resolved once team chat, Tab, or combat anchors IFF).
+    pub is_unconfirmed: bool,
 }
 
 pub struct MatchTracker {
@@ -243,7 +246,7 @@ impl MatchTracker {
         self.my_canonical_nick = norm.clone();
         if !norm.is_empty() {
             self.team_graph.force_anchor_local_player(&norm);
-            self.refresh_all_alignments();
+            let _ = self.refresh_all_alignments();
         }
     }
 
@@ -509,8 +512,49 @@ impl MatchTracker {
             }
         }
 
-        self.refresh_all_alignments();
+        if let Some(cue) = self.refresh_all_alignments() {
+            pending_cue = pick_higher_cue(pending_cue, cue);
+        }
         pending_cue
+    }
+
+    /// Anchors team IFF from `/gamechat` team/squad messages & radio commands (`Cover me!`,
+    /// `Attack the D point!`, etc.) from the very first seconds of battle — BEFORE the local
+    /// player ever gets a kill or dies!
+    ///
+    /// - `mode` in `{Team, Squad, Команда, Отряд}` with `!api_enemy_flag` -> guaranteed `Friendly`.
+    /// - `api_enemy_flag == true` -> guaranteed `Enemy`.
+    /// - `mode == "All"` with `!api_enemy_flag` is intentionally ignored (could be either team).
+    pub fn ingest_gamechat_sender(
+        &mut self,
+        sender: &str,
+        mode: &str,
+        api_enemy_flag: bool,
+    ) -> Option<SoundCueKind> {
+        let key = normalize_player_identity(sender);
+        if key.is_empty() {
+            return None;
+        }
+        if !self.my_canonical_nick.is_empty() && key == self.my_canonical_nick {
+            return None;
+        }
+
+        if api_enemy_flag {
+            self.team_graph.anchor_player(&key, TeamAlignment::Enemy);
+        } else {
+            let mode_lc = mode.trim().to_lowercase();
+            let is_team_only_channel = mode_lc == "team"
+                || mode_lc == "squad"
+                || mode_lc.contains("команд")
+                || mode_lc.contains("отряд");
+            if is_team_only_channel {
+                self.team_graph.anchor_player(&key, TeamAlignment::Friendly);
+            } else {
+                return None;
+            }
+        }
+
+        self.refresh_all_alignments()
     }
 
     fn clear_elimination_on_live_activity(&mut self, canonical_key: &str) {
@@ -580,7 +624,7 @@ impl MatchTracker {
             }
         }
 
-        self.refresh_all_alignments();
+        let _ = self.refresh_all_alignments();
     }
 
     /// Returns `(disconnected_enemy_names, disconnected_ally_names)` for all HUD-disconnected players
@@ -603,25 +647,23 @@ impl MatchTracker {
         (enemies, allies)
     }
 
-    /// Computes accurate, synchronized match-wide counters that never drop to 0 on 15s row eviction,
-    /// respawn overwrite, or `show_dead_enemies == false`.
+    /// Computes accurate, synchronized match-wide counters that update from the VERY FIRST KILL
+    /// and never drop to 0 on 15s row eviction, respawn overwrite, or `show_dead_enemies == false`.
+    /// Excludes confirmed allies (`TeamAlignment::Friendly`); unanchored early-match players
+    /// (`TeamAlignment::Unknown`) are included until IFF anchors their component, at which point
+    /// confirmed allies immediately drop out while confirmed enemies remain.
     pub fn build_roster_counters(&mut self) -> RosterCounters {
-        let has_nick = !self.my_canonical_nick.is_empty();
-        let is_counted_enemy = |align: TeamAlignment, key: &str| -> bool {
+        let is_visible_hostile_or_unconfirmed = |align: TeamAlignment, key: &str| -> bool {
             if !self.my_canonical_nick.is_empty() && key == self.my_canonical_nick {
                 return false;
             }
-            match align {
-                TeamAlignment::Enemy => true,
-                TeamAlignment::Friendly => false,
-                TeamAlignment::Unknown => !has_nick,
-            }
+            align != TeamAlignment::Friendly
         };
 
         let alive_enemies = self
             .players
             .iter()
-            .filter(|(k, rec)| rec.alive && is_counted_enemy(rec.alignment, k))
+            .filter(|(k, rec)| rec.alive && is_visible_hostile_or_unconfirmed(rec.alignment, k))
             .count();
 
         let mut destroyed_enemy_vehicles: u32 = 0;
@@ -634,7 +676,7 @@ impl MatchTracker {
             .collect();
         for (key, count) in death_entries {
             let align = self.team_graph.alignment_of(&key);
-            if is_counted_enemy(align, &key) && count > 0 {
+            if is_visible_hostile_or_unconfirmed(align, &key) && count > 0 {
                 destroyed_enemy_vehicles = destroyed_enemy_vehicles.saturating_add(count);
                 dead_enemy_players_seen += 1;
             }
@@ -653,7 +695,7 @@ impl MatchTracker {
                     elim_ally_keys.insert(key);
                 }
                 TeamAlignment::Unknown => {
-                    if !has_nick {
+                    if self.my_canonical_nick.is_empty() {
                         elim_enemy_keys.insert(key);
                     }
                 }
@@ -704,14 +746,36 @@ impl MatchTracker {
         }
     }
 
-    fn refresh_all_alignments(&mut self) {
+    /// Updates every tracked player's alignment from `BipartiteTeamGraph`.
+    /// When an alive high-priority vehicle (`SPAA`, `CAS`, `AtgmHeli`, `NukeCarrier`) transitions
+    /// from `Unknown -> Enemy` and has not yet triggered an alert for its current vehicle,
+    /// returns the highest-priority sound cue immediately!
+    fn refresh_all_alignments(&mut self) -> Option<SoundCueKind> {
         let keys: Vec<String> = self.players.keys().cloned().collect();
+        let mut pending_cue: Option<SoundCueKind> = None;
         for k in keys {
             let align = self.team_graph.alignment_of(&k);
             if let Some(rec) = self.players.get_mut(&k) {
+                let became_enemy =
+                    rec.alignment != TeamAlignment::Enemy && align == TeamAlignment::Enemy;
                 rec.alignment = align;
+
+                if became_enemy
+                    && rec.alive
+                    && rec.alerted_for_vehicle.as_deref() != Some(rec.vehicle.as_str())
+                {
+                    if rec.category == ThreatCategory::Spaa {
+                        rec.alerted_for_vehicle = Some(rec.vehicle.clone());
+                        pending_cue = pick_higher_cue(pending_cue, SoundCueKind::SpaaDetected);
+                    } else if rec.category.is_high_priority_cas_or_nuke() {
+                        rec.alerted_for_vehicle = Some(rec.vehicle.clone());
+                        pending_cue =
+                            pick_higher_cue(pending_cue, SoundCueKind::CasOrNukeDetected);
+                    }
+                }
             }
         }
+        pending_cue
     }
 
     fn upsert_actor(
@@ -810,8 +874,13 @@ impl MatchTracker {
         }
     }
 
-    /// Builds sorted roster rows. By default (`show_allies == false`), strictly filters out Friendly
-    /// and unconfirmed units once nickname is set, showing ONLY confirmed enemies (plus Nuke carriers).
+    /// Builds sorted roster rows visible from the VERY FIRST KILL in the battle.
+    /// - Confirmed `Enemy` rows always show first (sorted by threat priority).
+    /// - Confirmed `Friendly` rows are hidden unless `show_allies == true`.
+    /// - Unanchored `Unknown` rows (before team chat, Tab, or a kill links their IFF component)
+    ///   are shown immediately with `is_unconfirmed = true` so the roster is NEVER empty while
+    ///   waiting for the local player's first kill/death; as soon as IFF anchors their component,
+    ///   allies automatically vanish and confirmed enemies upgrade seamlessly.
     pub fn build_enemy_rows(
         &self,
         include_dead: bool,
@@ -828,9 +897,7 @@ impl MatchTracker {
                 match rec.alignment {
                     TeamAlignment::Enemy => true,
                     TeamAlignment::Friendly => show_allies,
-                    TeamAlignment::Unknown => {
-                        !has_nick || rec.category == ThreatCategory::NukeCarrier
-                    }
+                    TeamAlignment::Unknown => true,
                 }
             })
             .map(|rec| EnemyDisplayRow {
@@ -841,6 +908,7 @@ impl MatchTracker {
                 alive: rec.alive,
                 is_revenge_threat: rec.is_revenge_threat,
                 is_ally: rec.alignment == TeamAlignment::Friendly,
+                is_unconfirmed: has_nick && rec.alignment == TeamAlignment::Unknown,
             })
             .collect();
 
@@ -848,6 +916,7 @@ impl MatchTracker {
             b.alive
                 .cmp(&a.alive)
                 .then_with(|| a.is_ally.cmp(&b.is_ally))
+                .then_with(|| a.is_unconfirmed.cmp(&b.is_unconfirmed))
                 .then_with(|| b.is_revenge_threat.cmp(&a.is_revenge_threat))
                 .then_with(|| a.category_rank.cmp(&b.category_rank))
                 .then_with(|| a.display_name.cmp(&b.display_name))
@@ -998,7 +1067,7 @@ mod tests {
         let mut tracker = MatchTracker::new("Miltunya");
         let t0 = Instant::now();
 
-        // Unanchored enemy gets an award
+        // Unanchored player gets an award -> immediately visible as unconfirmed until IFF anchors
         let ev = parse_hud_message(
             "EnemyTab (Панцирь-С1) получил \"Спасатель танков: x1\"",
             false,
@@ -1006,11 +1075,16 @@ mod tests {
         )
         .unwrap();
         tracker.ingest_event(&ev, &db, t0, 15, 90);
-        // Unknown alignment -> hidden when nickname is set
-        assert_eq!(tracker.build_roster_counters().alive_enemies, 0);
+        let rows_before = tracker.build_enemy_rows(true, false);
+        assert_eq!(rows_before.len(), 1);
+        assert!(rows_before[0].is_unconfirmed);
+        assert_eq!(tracker.build_roster_counters().alive_enemies, 1);
 
-        // Tab scan confirms EnemyTab is on enemy team & alive!
+        // Tab scan confirms EnemyTab is on enemy team & alive -> becomes confirmed (`is_unconfirmed = false`)
         tracker.sync_tab_roster(&[], &[], &["EnemyTab".to_string()], &[], t0 + Duration::from_secs(2));
+        let rows_confirmed = tracker.build_enemy_rows(true, false);
+        assert_eq!(rows_confirmed.len(), 1);
+        assert!(!rows_confirmed[0].is_unconfirmed);
         assert_eq!(tracker.build_roster_counters().alive_enemies, 1);
 
         // Later Tab scan sees EnemyTab eliminated (dimmed gray)
@@ -1018,5 +1092,63 @@ mod tests {
         let c = tracker.build_roster_counters();
         assert_eq!(c.alive_enemies, 0);
         assert_eq!(c.eliminated_enemies, 1);
+    }
+
+    #[test]
+    fn first_kill_shows_vehicles_immediately_before_player_kills_or_dies() {
+        let db = TacticalDatabase::load();
+        let mut tracker = MatchTracker::new("Miltunya");
+        let t0 = Instant::now();
+
+        // First kill in the match involves two OTHER players (Miltunya hasn't killed or died yet!)
+        let first_kill = parse_hud_message(
+            "PlayerA (Т-80БВМ) уничтожил PlayerB (Leopard 2A7V)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&first_kill, &db, t0, 15, 90);
+
+        let rows = tracker.build_enemy_rows(true, false);
+        assert_eq!(rows.len(), 2, "must display vehicles from the very first kill");
+        assert!(rows.iter().all(|r| r.is_unconfirmed));
+        let c = tracker.build_roster_counters();
+        assert_eq!(c.alive_enemies, 1);
+        assert_eq!(c.destroyed_enemy_vehicles, 1);
+    }
+
+    #[test]
+    fn gamechat_team_message_anchors_iff_from_first_kill_and_fires_newly_confirmed_alert() {
+        let db = TacticalDatabase::load();
+        let mut tracker = MatchTracker::new("Miltunya");
+        let t0 = Instant::now();
+
+        // 1. Kill #1 happens BEFORE Miltunya ever shoots: EnemySpaa (Панцирь-С1) kills AllyScout (2С38)
+        let ev1 = parse_hud_message(
+            "EnemySpaa (Панцирь-С1) уничтожил AllyScout (2С38)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        // Still unanchored -> visible immediately, NO premature false-alarm sound yet
+        let cue1 = tracker.ingest_event(&ev1, &db, t0, 15, 90);
+        assert_eq!(cue1, None);
+        assert_eq!(tracker.build_enemy_rows(true, false).len(), 2);
+
+        // 2. AllyScout (or any connected ally) sends a Team radio message in `/gamechat`!
+        //    Instantly anchors AllyScout = Friendly (hidden!) and EnemySpaa = Enemy (confirmed + SPAA alert!)
+        let cue2 = tracker.ingest_gamechat_sender("AllyScout", "Team", false);
+        assert_eq!(cue2, Some(SoundCueKind::SpaaDetected));
+
+        let rows = tracker.build_enemy_rows(true, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].display_name, "EnemySpaa");
+        assert_eq!(rows[0].vehicle, "Панцирь-С1");
+        assert!(!rows[0].is_unconfirmed);
+        assert!(!rows[0].is_ally);
+
+        // Mode "All" with enemy=false must NOT falsely anchor an enemy as friendly
+        let _ = tracker.ingest_gamechat_sender("EnemySpaa", "All", false);
+        assert_eq!(tracker.build_enemy_rows(true, false).len(), 1);
     }
 }

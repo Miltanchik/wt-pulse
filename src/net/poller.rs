@@ -10,7 +10,7 @@ use crate::domain::state::{ConnectionState, OverlaySnapshot};
 use crate::domain::stats_tracker::{current_unix_secs, StatsTracker};
 use crate::domain::tactical_advisor::TacticalAdvisor;
 use crate::net::client::WtHttpClient;
-use crate::net::endpoints::HudMsgResponse;
+use crate::net::endpoints::{GameChatItem, HudMsgResponse};
 use crate::ui::screen_reader::WtScreenReader;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -58,8 +58,10 @@ pub fn run_telemetry_worker(
 
     let mut last_evt_id: u32 = 0;
     let mut last_dmg_id: u32 = 0;
+    let mut last_chat_id: u32 = 0;
     let mut empty_evt_polls: u32 = 0;
     let mut empty_dmg_polls: u32 = 0;
+    let mut empty_chat_polls: u32 = 0;
     let mut battle_tick_counter: u32 = 0;
     let mut candidate_map_active = false;
     let mut force_meta_next_tick = false;
@@ -70,6 +72,7 @@ pub fn run_telemetry_worker(
         Vec::with_capacity(MAX_PENDING_CANDIDATE_EVENTS);
     let mut pending_candidate_raw_msgs: Vec<String> =
         Vec::with_capacity(MAX_PENDING_CANDIDATE_EVENTS);
+    let mut pending_candidate_chats: Vec<GameChatItem> = Vec::with_capacity(32);
     let mut last_published = OverlaySnapshot::default();
 
     publish_if_changed(
@@ -199,7 +202,9 @@ pub fn run_telemetry_worker(
                             candidate_map_active = false;
                             pending_candidate_events.clear();
                             pending_candidate_raw_msgs.clear();
+                            pending_candidate_chats.clear();
                             sync_hangar_cursors(&mut client, &mut last_evt_id, &mut last_dmg_id);
+                            sync_hangar_chat_cursor(&mut client, &mut last_chat_id);
                             None
                         };
                         ApiProbeResult::Reachable {
@@ -217,13 +222,16 @@ pub fn run_telemetry_worker(
                                 candidate_map_active = true;
                                 pending_candidate_events.clear();
                                 pending_candidate_raw_msgs.clear();
+                                pending_candidate_chats.clear();
                                 empty_evt_polls = 0;
                                 empty_dmg_polls = 0;
+                                empty_chat_polls = 0;
                                 calibrate_battle_entry_cursors(
                                     &mut client,
                                     &mut last_evt_id,
                                     &mut last_dmg_id,
                                 );
+                                calibrate_battle_entry_chat_cursor(&mut client, &mut last_chat_id);
                             }
 
                             let is_test_drive = mission
@@ -232,6 +240,17 @@ pub fn run_telemetry_worker(
                                 .unwrap_or(false);
 
                             if !is_test_drive {
+                                if let Ok(chats) = poll_gamechat_incremental(
+                                    &mut client,
+                                    &mut last_chat_id,
+                                    &mut empty_chat_polls,
+                                ) {
+                                    for ch in chats {
+                                        if pending_candidate_chats.len() < 32 {
+                                            pending_candidate_chats.push(ch);
+                                        }
+                                    }
+                                }
                                 if let Ok(mut hud) = client.fetch_hudmsg(last_evt_id, last_dmg_id) {
                                     already_polled_hud_this_tick = true;
                                     maybe_resync_stale_cursors(
@@ -297,10 +316,16 @@ pub fn run_telemetry_worker(
                 } => {
                     empty_evt_polls = 0;
                     empty_dmg_polls = 0;
+                    empty_chat_polls = 0;
                     match_tracker.reset_match();
                     tactical_advisor.reset_match_memory();
                     let resumed_cursors =
                         stats_tracker.begin_new_match(match_id, fingerprint, entered_at_unix);
+
+                    // Always replay early `/gamechat` team/squad senders first so IFF is anchored from Kill #1!
+                    for ch in pending_candidate_chats.drain(..) {
+                        let _ = match_tracker.ingest_gamechat_sender(&ch.sender, &ch.mode, ch.enemy);
+                    }
 
                     if let Some((saved_evt, saved_dmg)) = resumed_cursors {
                         // Resuming the exact same match after an app restart:
@@ -354,11 +379,14 @@ pub fn run_telemetry_worker(
                     stats_tracker.end_current_match();
                     pending_candidate_events.clear();
                     pending_candidate_raw_msgs.clear();
+                    pending_candidate_chats.clear();
                     empty_evt_polls = 0;
                     empty_dmg_polls = 0;
+                    empty_chat_polls = 0;
                     match_tracker.reset_match();
                     tactical_advisor.reset_match_memory();
                     calibrate_battle_entry_cursors(&mut client, &mut last_evt_id, &mut last_dmg_id);
+                    calibrate_battle_entry_chat_cursor(&mut client, &mut last_chat_id);
                     let _ = stats_tracker.begin_new_match(match_id, fingerprint, entered_at_unix);
                     stats_tracker.update_synced_cursors(last_evt_id, last_dmg_id);
                     stats_tracker.persist_now();
@@ -373,23 +401,47 @@ pub fn run_telemetry_worker(
                     candidate_map_active = false;
                     pending_candidate_events.clear();
                     pending_candidate_raw_msgs.clear();
+                    pending_candidate_chats.clear();
                     empty_evt_polls = 0;
                     empty_dmg_polls = 0;
+                    empty_chat_polls = 0;
                     match_tracker.reset_match();
                     tactical_advisor.reset_match_memory();
                     stats_tracker.end_current_match();
                     if state_machine.connection_state() == ConnectionState::GameOffline {
                         last_evt_id = 0;
                         last_dmg_id = 0;
+                        last_chat_id = 0;
                     } else {
                         sync_hangar_cursors(&mut client, &mut last_evt_id, &mut last_dmg_id);
+                        sync_hangar_chat_cursor(&mut client, &mut last_chat_id);
                     }
                 }
                 MatchTransition::None => {}
             }
 
-            // Track local player's active vehicle from `/indicators` and scan spawn screen when not spawned
+            // Track local player's active vehicle from `/indicators` and poll `/gamechat` for instant Team IFF
             if state_machine.in_match() {
+                if let Ok(chats) = poll_gamechat_incremental(
+                    &mut client,
+                    &mut last_chat_id,
+                    &mut empty_chat_polls,
+                ) {
+                    let mut chat_cue: Option<SoundCueKind> = None;
+                    for ch in &chats {
+                        if let Some(cue) =
+                            match_tracker.ingest_gamechat_sender(&ch.sender, &ch.mode, ch.enemy)
+                        {
+                            chat_cue = merge_cue(chat_cue, cue);
+                        }
+                    }
+                    if !chats.is_empty() {
+                        sync_disconnected_to_tactical(&mut match_tracker, &mut tactical_advisor);
+                    }
+                    if let Some(cue) = chat_cue {
+                        maybe_fire_cue(&mut sound_engine, &cfg, cue);
+                    }
+                }
                 if let Ok(ind) = client.fetch_indicators() {
                     if ind.valid && !ind.vehicle_type.trim().is_empty() {
                         tactical_advisor.record_player_spawn(
@@ -737,6 +789,71 @@ fn sync_hangar_cursors(client: &mut WtHttpClient, last_evt: &mut u32, last_dmg: 
         *last_evt = max_evt;
         *last_dmg = max_dmg;
     }
+}
+
+fn sync_hangar_chat_cursor(client: &mut WtHttpClient, last_chat_id: &mut u32) {
+    if let Ok(full) = client.fetch_gamechat(0) {
+        *last_chat_id = full.iter().map(|x| x.id).max().unwrap_or(0);
+    }
+}
+
+fn calibrate_battle_entry_chat_cursor(client: &mut WtHttpClient, last_chat_id: &mut u32) {
+    let Ok(full) = client.fetch_gamechat(0) else {
+        return;
+    };
+    let max_id = full.iter().map(|x| x.id).max().unwrap_or(0);
+    if max_id < *last_chat_id {
+        *last_chat_id = 0;
+    } else if *last_chat_id == 0 {
+        let mut stale_watermark = 0u32;
+        if let Some(last_time) = full.last().and_then(|x| x.time) {
+            for item in &full {
+                if let Some(t) = item.time {
+                    if t > last_time + 30 {
+                        stale_watermark = stale_watermark.max(item.id);
+                    }
+                }
+            }
+        }
+        *last_chat_id = stale_watermark;
+    }
+}
+
+fn poll_gamechat_incremental(
+    client: &mut WtHttpClient,
+    last_chat_id: &mut u32,
+    empty_chat_polls: &mut u32,
+) -> Result<Vec<GameChatItem>, ()> {
+    let mut items = client.fetch_gamechat(*last_chat_id)?;
+    if items.is_empty() {
+        *empty_chat_polls = empty_chat_polls.saturating_add(1);
+        if *last_chat_id > 0 && *empty_chat_polls >= EMPTY_POLLS_BEFORE_RESYNC {
+            *empty_chat_polls = 0;
+            if let Ok(full) = client.fetch_gamechat(0) {
+                if let Some(max_id) = full.iter().map(|x| x.id).max() {
+                    if max_id < *last_chat_id {
+                        *last_chat_id = 0;
+                        items = full;
+                    }
+                }
+            }
+        }
+    } else {
+        *empty_chat_polls = 0;
+    }
+
+    let prev = *last_chat_id;
+    let mut fresh = Vec::with_capacity(items.len());
+    for item in items {
+        if item.id <= prev {
+            continue;
+        }
+        if item.id > *last_chat_id {
+            *last_chat_id = item.id;
+        }
+        fresh.push(item);
+    }
+    Ok(fresh)
 }
 
 /// Calibrates cursors once when a candidate map first loads:

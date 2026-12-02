@@ -1,5 +1,6 @@
 use crate::net::endpoints::{
-    HudMsgResponse, IndicatorsResponse, MapInfoResponse, MissionResponse, StateResponse,
+    GameChatItem, HudMsgResponse, IndicatorsResponse, MapInfoResponse, MissionResponse,
+    StateResponse,
 };
 use std::io::Read;
 use std::time::Duration;
@@ -63,6 +64,11 @@ impl WtHttpClient {
 
     pub fn fetch_hudmsg(&mut self, last_evt: u32, last_dmg: u32) -> Result<HudMsgResponse, ()> {
         let path = format!("/hudmsg?lastEvt={}&lastDmg={}", last_evt, last_dmg);
+        self.get_json(&path)
+    }
+
+    pub fn fetch_gamechat(&mut self, last_id: u32) -> Result<Vec<GameChatItem>, ()> {
+        let path = format!("/gamechat?lastId={}", last_id);
         self.get_json(&path)
     }
 }
