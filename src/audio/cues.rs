@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::MediaPlayer;
@@ -94,9 +95,21 @@ pub struct SoundEngine {
     playback_buffers: [Vec<u8>; 2],
     active_slot: usize,
     last_played_at: Option<(Instant, SoundCueKind)>,
+    /// Cached custom PCM-16 WAV files `(path -> (mtime, bytes))` to avoid disk I/O on battle triggers.
+    custom_wav_cache: HashMap<String, (Option<SystemTime>, Vec<u8>)>,
     /// Reusable WinRT MediaPlayer for custom `.mp3` / `.ogg` / non-PCM16 `.wav` files.
     media_player: Option<MediaPlayer>,
     com_initialized: bool,
+}
+
+impl Drop for SoundEngine {
+    fn drop(&mut self) {
+        self.pause_media_player();
+        // Synchronously stop any async PlaySoundW before dropping pinned RAM buffers!
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
+        }
+    }
 }
 
 impl SoundEngine {
@@ -120,6 +133,7 @@ impl SoundEngine {
             playback_buffers: [Vec::with_capacity(32_768), Vec::with_capacity(32_768)],
             active_slot: 0,
             last_played_at: None,
+            custom_wav_cache: HashMap::with_capacity(4),
             media_player: None,
             com_initialized: false,
         }
@@ -174,12 +188,27 @@ impl SoundEngine {
             .unwrap_or(false);
 
         if is_wav_ext {
-            if let Ok(bytes) = fs::read(path) {
-                if is_pcm16_wav(&bytes) {
-                    self.pause_media_player();
-                    self.play_pcm16_bytes(&bytes, vol);
-                    return;
+            let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+            let cache_hit = self
+                .custom_wav_cache
+                .get(trimmed)
+                .map(|(cached_mtime, _)| *cached_mtime == mtime)
+                .unwrap_or(false);
+            if !cache_hit {
+                if let Ok(bytes) = fs::read(path) {
+                    if is_pcm16_wav(&bytes) {
+                        if self.custom_wav_cache.len() >= 8 {
+                            self.custom_wav_cache.clear();
+                        }
+                        self.custom_wav_cache
+                            .insert(trimmed.to_string(), (mtime, bytes));
+                    }
                 }
+            }
+            if let Some((_, cached_bytes)) = self.custom_wav_cache.get(trimmed).cloned() {
+                self.pause_media_player();
+                self.play_pcm16_bytes(&cached_bytes, vol);
+                return;
             }
         }
 

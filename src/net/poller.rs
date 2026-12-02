@@ -5,13 +5,16 @@ use crate::config::{AlertRuleConfig, AppConfig};
 use crate::domain::debug_log::UnparsedHudLogger;
 use crate::domain::match_state::{ApiProbeResult, MatchStateMachine, MatchTransition};
 use crate::domain::match_tracker::MatchTracker;
-use crate::domain::parser::{normalize_player_identity, parse_hud_message, CombatEvent};
+use crate::domain::parser::{
+    is_known_ignored_hud_message, normalize_player_identity, parse_hud_message, CombatEvent,
+};
 use crate::domain::state::{ConnectionState, OverlaySnapshot};
 use crate::domain::stats_tracker::{current_unix_secs, StatsTracker};
 use crate::domain::tactical_advisor::TacticalAdvisor;
 use crate::net::client::WtHttpClient;
-use crate::net::endpoints::{GameChatItem, HudMsgResponse};
+use crate::net::endpoints::{GameChatItem, HudLogItem, HudMsgResponse};
 use crate::ui::screen_reader::WtScreenReader;
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,9 +23,51 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_SNAPSHOT_UPDATED: u32 = 0x8001;
 
-const MAX_PENDING_CANDIDATE_EVENTS: usize = 64;
+const MAX_PENDING_CANDIDATE_EVENTS: usize = 2048;
+const MAX_PENDING_CANDIDATE_CHATS: usize = 256;
 const OCR_SCAN_COOLDOWN_MS: u64 = 500;
 const EMPTY_POLLS_BEFORE_RESYNC: u32 = 8;
+
+#[derive(Debug, Clone)]
+struct ParsedHudEvent {
+    is_damage_stream: bool,
+    id: u32,
+    event: CombatEvent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StreamAnchor {
+    id: u32,
+    time: Option<u32>,
+    msg_hash: u64,
+}
+
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+impl StreamAnchor {
+    fn from_item(item: &HudLogItem) -> Self {
+        Self {
+            id: item.id,
+            time: item.time,
+            msg_hash: fnv1a_hash(&item.msg),
+        }
+    }
+
+    fn from_chat(item: &GameChatItem) -> Self {
+        Self {
+            id: item.id,
+            time: item.time,
+            msg_hash: fnv1a_hash(&item.msg),
+        }
+    }
+}
 
 pub enum WorkerCommand {
     /// Updates runtime config and asynchronously saves `config.json` on the worker thread (zero UI-thread disk I/O)
@@ -59,6 +104,11 @@ pub fn run_telemetry_worker(
     let mut last_evt_id: u32 = 0;
     let mut last_dmg_id: u32 = 0;
     let mut last_chat_id: u32 = 0;
+    let mut evt_anchor = StreamAnchor::default();
+    let mut dmg_anchor = StreamAnchor::default();
+    let mut chat_anchor = StreamAnchor::default();
+    let mut processed_evt_ids: HashSet<u32> = HashSet::with_capacity(256);
+    let mut processed_dmg_ids: HashSet<u32> = HashSet::with_capacity(512);
     let mut empty_evt_polls: u32 = 0;
     let mut empty_dmg_polls: u32 = 0;
     let mut empty_chat_polls: u32 = 0;
@@ -68,11 +118,11 @@ pub fn run_telemetry_worker(
     let mut last_poll_at = Instant::now() - Duration::from_secs(5);
     let mut last_spawn_ocr = Instant::now() - Duration::from_secs(5);
     let mut last_tab_ocr = Instant::now() - Duration::from_secs(5);
-    let mut pending_candidate_events: Vec<CombatEvent> =
-        Vec::with_capacity(MAX_PENDING_CANDIDATE_EVENTS);
+    let mut pending_candidate_events: Vec<ParsedHudEvent> =
+        Vec::with_capacity(128);
     let mut pending_candidate_raw_msgs: Vec<String> =
-        Vec::with_capacity(MAX_PENDING_CANDIDATE_EVENTS);
-    let mut pending_candidate_chats: Vec<GameChatItem> = Vec::with_capacity(32);
+        Vec::with_capacity(128);
+    let mut pending_candidate_chats: Vec<GameChatItem> = Vec::with_capacity(64);
     let mut last_published = OverlaySnapshot::default();
 
     publish_if_changed(
@@ -191,6 +241,7 @@ pub fn run_telemetry_worker(
                         candidate_map_active = false;
                         pending_candidate_events.clear();
                         pending_candidate_raw_msgs.clear();
+                        pending_candidate_chats.clear();
                     }
                     ApiProbeResult::Unavailable
                 }
@@ -203,8 +254,18 @@ pub fn run_telemetry_worker(
                             pending_candidate_events.clear();
                             pending_candidate_raw_msgs.clear();
                             pending_candidate_chats.clear();
-                            sync_hangar_cursors(&mut client, &mut last_evt_id, &mut last_dmg_id);
-                            sync_hangar_chat_cursor(&mut client, &mut last_chat_id);
+                            sync_hangar_cursors(
+                                &mut client,
+                                &mut last_evt_id,
+                                &mut last_dmg_id,
+                                &mut evt_anchor,
+                                &mut dmg_anchor,
+                            );
+                            sync_hangar_chat_cursor(
+                                &mut client,
+                                &mut last_chat_id,
+                                &mut chat_anchor,
+                            );
                             None
                         };
                         ApiProbeResult::Reachable {
@@ -223,6 +284,8 @@ pub fn run_telemetry_worker(
                                 pending_candidate_events.clear();
                                 pending_candidate_raw_msgs.clear();
                                 pending_candidate_chats.clear();
+                                processed_evt_ids.clear();
+                                processed_dmg_ids.clear();
                                 empty_evt_polls = 0;
                                 empty_dmg_polls = 0;
                                 empty_chat_polls = 0;
@@ -230,8 +293,14 @@ pub fn run_telemetry_worker(
                                     &mut client,
                                     &mut last_evt_id,
                                     &mut last_dmg_id,
+                                    &mut evt_anchor,
+                                    &mut dmg_anchor,
                                 );
-                                calibrate_battle_entry_chat_cursor(&mut client, &mut last_chat_id);
+                                calibrate_battle_entry_chat_cursor(
+                                    &mut client,
+                                    &mut last_chat_id,
+                                    &mut chat_anchor,
+                                );
                             }
 
                             let is_test_drive = mission
@@ -243,10 +312,11 @@ pub fn run_telemetry_worker(
                                 if let Ok(chats) = poll_gamechat_incremental(
                                     &mut client,
                                     &mut last_chat_id,
+                                    &mut chat_anchor,
                                     &mut empty_chat_polls,
                                 ) {
                                     for ch in chats {
-                                        if pending_candidate_chats.len() < 32 {
+                                        if pending_candidate_chats.len() < MAX_PENDING_CANDIDATE_CHATS {
                                             pending_candidate_chats.push(ch);
                                         }
                                     }
@@ -258,6 +328,10 @@ pub fn run_telemetry_worker(
                                         &mut hud,
                                         &mut last_evt_id,
                                         &mut last_dmg_id,
+                                        &mut evt_anchor,
+                                        &mut dmg_anchor,
+                                        &mut processed_evt_ids,
+                                        &mut processed_dmg_ids,
                                         &mut empty_evt_polls,
                                         &mut empty_dmg_polls,
                                     );
@@ -272,18 +346,24 @@ pub fn run_telemetry_worker(
                                         &hud,
                                         &mut last_evt_id,
                                         &mut last_dmg_id,
+                                        &mut evt_anchor,
+                                        &mut dmg_anchor,
+                                        &mut processed_evt_ids,
+                                        &mut processed_dmg_ids,
                                         &db,
                                         &mut debug_logger,
                                     );
                                     if !parsed.is_empty() {
                                         let my_nick =
                                             normalize_player_identity(&cfg.player_nickname);
-                                        state_machine.observe_hud_events(&parsed, &my_nick);
-                                        for ev in parsed {
+                                        let raw_evs: Vec<CombatEvent> =
+                                            parsed.iter().map(|p| p.event.clone()).collect();
+                                        state_machine.observe_hud_events(&raw_evs, &my_nick);
+                                        for pev in parsed {
                                             if pending_candidate_events.len()
                                                 < MAX_PENDING_CANDIDATE_EVENTS
                                             {
-                                                pending_candidate_events.push(ev);
+                                                pending_candidate_events.push(pev);
                                             }
                                         }
                                     }
@@ -291,6 +371,7 @@ pub fn run_telemetry_worker(
                             } else {
                                 pending_candidate_events.clear();
                                 pending_candidate_raw_msgs.clear();
+                                pending_candidate_chats.clear();
                             }
 
                             client.fetch_state().map(|s| s.valid).unwrap_or(false)
@@ -327,37 +408,67 @@ pub fn run_telemetry_worker(
                         let _ = match_tracker.ingest_gamechat_sender(&ch.sender, &ch.mode, ch.enemy);
                     }
 
+                    let my_nick = normalize_player_identity(&cfg.player_nickname);
+                    for raw_msg in pending_candidate_raw_msgs.drain(..) {
+                        tactical_advisor.observe_hud_text_for_scouting(&raw_msg, &my_nick);
+                    }
+
                     if let Some((saved_evt, saved_dmg)) = resumed_cursors {
                         // Resuming the exact same match after an app restart:
-                        // advance watermarks past already-persisted IDs so session K/D/A isn't double-counted.
+                        // 1. Replay ALL candidate events into MatchTracker so Enemy Roster + IFF rebuild cleanly.
+                        // 2. Count into StatsTracker STRICTLY for events strictly newer than persisted cursors
+                        //    (`id > saved_evt` / `id > saved_dmg`) — zero double-counting AND zero dropped kills!
+                        let mut highest_cue: Option<SoundCueKind> = None;
+                        for pev in pending_candidate_events.drain(..) {
+                            let is_new_for_stats = if pev.is_damage_stream {
+                                pev.id > saved_dmg
+                            } else {
+                                pev.id > saved_evt
+                            };
+                            let cues = ingest_combat_event_synchronized(
+                                &pev.event,
+                                &my_nick,
+                                &db,
+                                &loadout_db,
+                                &cfg,
+                                now,
+                                is_new_for_stats,
+                                &mut match_tracker,
+                                &mut stats_tracker,
+                                &mut tactical_advisor,
+                            );
+                            if is_new_for_stats {
+                                highest_cue = merge_enabled_cues(highest_cue, &cues, &cfg);
+                            }
+                        }
                         if saved_evt > last_evt_id {
                             last_evt_id = saved_evt;
                         }
                         if saved_dmg > last_dmg_id {
                             last_dmg_id = saved_dmg;
                         }
-                        pending_candidate_events.clear();
-                        pending_candidate_raw_msgs.clear();
-                    } else {
-                        let my_nick = normalize_player_identity(&cfg.player_nickname);
-                        for raw_msg in pending_candidate_raw_msgs.drain(..) {
-                            tactical_advisor.observe_hud_text_for_scouting(&raw_msg, &my_nick);
+                        sync_disconnected_to_tactical(&mut match_tracker, &mut tactical_advisor);
+                        stats_tracker.update_synced_cursors(last_evt_id, last_dmg_id);
+                        stats_tracker.persist_if_dirty();
+                        if let Some(cue) = highest_cue {
+                            maybe_fire_cue(&mut sound_engine, &cfg, cue);
                         }
+                    } else {
                         let mut highest_cue: Option<SoundCueKind> = None;
-                        for ev in pending_candidate_events.drain(..) {
-                            if let Some(cue) = ingest_combat_event_synchronized(
-                                &ev,
+                        for pev in pending_candidate_events.drain(..) {
+                            let cues = ingest_combat_event_synchronized(
+                                &pev.event,
                                 &my_nick,
                                 &db,
                                 &loadout_db,
                                 &cfg,
                                 now,
+                                true,
                                 &mut match_tracker,
                                 &mut stats_tracker,
                                 &mut tactical_advisor,
-                            ) {
-                                highest_cue = merge_cue(highest_cue, cue);
-                            }
+                            );
+                            highest_cue = merge_enabled_cues(highest_cue, &cues, &cfg);
                         }
                         sync_disconnected_to_tactical(&mut match_tracker, &mut tactical_advisor);
                         stats_tracker.update_synced_cursors(last_evt_id, last_dmg_id);
@@ -380,13 +491,25 @@ pub fn run_telemetry_worker(
                     pending_candidate_events.clear();
                     pending_candidate_raw_msgs.clear();
                     pending_candidate_chats.clear();
+                    processed_evt_ids.clear();
+                    processed_dmg_ids.clear();
                     empty_evt_polls = 0;
                     empty_dmg_polls = 0;
                     empty_chat_polls = 0;
                     match_tracker.reset_match();
                     tactical_advisor.reset_match_memory();
-                    calibrate_battle_entry_cursors(&mut client, &mut last_evt_id, &mut last_dmg_id);
-                    calibrate_battle_entry_chat_cursor(&mut client, &mut last_chat_id);
+                    calibrate_battle_entry_cursors(
+                        &mut client,
+                        &mut last_evt_id,
+                        &mut last_dmg_id,
+                        &mut evt_anchor,
+                        &mut dmg_anchor,
+                    );
+                    calibrate_battle_entry_chat_cursor(
+                        &mut client,
+                        &mut last_chat_id,
+                        &mut chat_anchor,
+                    );
                     let _ = stats_tracker.begin_new_match(match_id, fingerprint, entered_at_unix);
                     stats_tracker.update_synced_cursors(last_evt_id, last_dmg_id);
                     stats_tracker.persist_now();
@@ -402,6 +525,8 @@ pub fn run_telemetry_worker(
                     pending_candidate_events.clear();
                     pending_candidate_raw_msgs.clear();
                     pending_candidate_chats.clear();
+                    processed_evt_ids.clear();
+                    processed_dmg_ids.clear();
                     empty_evt_polls = 0;
                     empty_dmg_polls = 0;
                     empty_chat_polls = 0;
@@ -412,9 +537,18 @@ pub fn run_telemetry_worker(
                         last_evt_id = 0;
                         last_dmg_id = 0;
                         last_chat_id = 0;
+                        evt_anchor = StreamAnchor::default();
+                        dmg_anchor = StreamAnchor::default();
+                        chat_anchor = StreamAnchor::default();
                     } else {
-                        sync_hangar_cursors(&mut client, &mut last_evt_id, &mut last_dmg_id);
-                        sync_hangar_chat_cursor(&mut client, &mut last_chat_id);
+                        sync_hangar_cursors(
+                            &mut client,
+                            &mut last_evt_id,
+                            &mut last_dmg_id,
+                            &mut evt_anchor,
+                            &mut dmg_anchor,
+                        );
+                        sync_hangar_chat_cursor(&mut client, &mut last_chat_id, &mut chat_anchor);
                     }
                 }
                 MatchTransition::None => {}
@@ -425,15 +559,14 @@ pub fn run_telemetry_worker(
                 if let Ok(chats) = poll_gamechat_incremental(
                     &mut client,
                     &mut last_chat_id,
+                    &mut chat_anchor,
                     &mut empty_chat_polls,
                 ) {
                     let mut chat_cue: Option<SoundCueKind> = None;
                     for ch in &chats {
-                        if let Some(cue) =
-                            match_tracker.ingest_gamechat_sender(&ch.sender, &ch.mode, ch.enemy)
-                        {
-                            chat_cue = merge_cue(chat_cue, cue);
-                        }
+                        let cues =
+                            match_tracker.ingest_gamechat_sender(&ch.sender, &ch.mode, ch.enemy);
+                        chat_cue = merge_enabled_cues(chat_cue, &cues, &cfg);
                     }
                     if !chats.is_empty() {
                         sync_disconnected_to_tactical(&mut match_tracker, &mut tactical_advisor);
@@ -512,6 +645,10 @@ pub fn run_telemetry_worker(
                         &mut hud,
                         &mut last_evt_id,
                         &mut last_dmg_id,
+                        &mut evt_anchor,
+                        &mut dmg_anchor,
+                        &mut processed_evt_ids,
+                        &mut processed_dmg_ids,
                         &mut empty_evt_polls,
                         &mut empty_dmg_polls,
                     );
@@ -527,25 +664,30 @@ pub fn run_telemetry_worker(
                         &hud,
                         &mut last_evt_id,
                         &mut last_dmg_id,
+                        &mut evt_anchor,
+                        &mut dmg_anchor,
+                        &mut processed_evt_ids,
+                        &mut processed_dmg_ids,
                         &db,
                         &mut debug_logger,
                     );
 
                     let mut highest_cue: Option<SoundCueKind> = None;
-                    for ev in &parsed_events {
-                        if let Some(cue) = ingest_combat_event_synchronized(
-                            ev,
+                    // Process EVERY event in the batch without early return (guarantees multi-kills count +N!)
+                    for pev in &parsed_events {
+                        let cues = ingest_combat_event_synchronized(
+                            &pev.event,
                             &my_nick,
                             &db,
                             &loadout_db,
                             &cfg,
                             now,
+                            true,
                             &mut match_tracker,
                             &mut stats_tracker,
                             &mut tactical_advisor,
-                        ) {
-                            highest_cue = merge_cue(highest_cue, cue);
-                        }
+                        );
+                        highest_cue = merge_enabled_cues(highest_cue, &cues, &cfg);
                     }
 
                     if !parsed_events.is_empty() {
@@ -554,6 +696,8 @@ pub fn run_telemetry_worker(
                     if last_evt_id != prev_evt || last_dmg_id != prev_dmg {
                         stats_tracker.update_synced_cursors(last_evt_id, last_dmg_id);
                     }
+                    // Single atomic disk flush AFTER cursors & all kills in the batch are updated!
+                    stats_tracker.persist_if_dirty();
 
                     if let Some(cue) = highest_cue {
                         maybe_fire_cue(&mut sound_engine, &cfg, cue);
@@ -585,10 +729,11 @@ fn ingest_combat_event_synchronized(
     loadout_db: &LoadoutDatabase,
     cfg: &AppConfig,
     now: Instant,
+    update_personal_stats: bool,
     match_tracker: &mut MatchTracker,
     stats_tracker: &mut StatsTracker,
     tactical_advisor: &mut TacticalAdvisor,
-) -> Option<SoundCueKind> {
+) -> Vec<SoundCueKind> {
     observe_local_vehicle_from_event(ev, my_nick, tactical_advisor, db, loadout_db);
 
     // If a player previously flagged as eliminated on Tab performs a live action in HUD,
@@ -613,7 +758,16 @@ fn ingest_combat_event_synchronized(
         _ => {}
     }
 
-    stats_tracker.ingest_event(ev, db, now);
+    let victim_is_confirmed_ally = match ev {
+        CombatEvent::Kill { victim, .. } | CombatEvent::CriticalOrFire { victim, .. } => {
+            match_tracker.is_confirmed_friendly(&victim.canonical_key)
+        }
+        _ => false,
+    };
+
+    if update_personal_stats {
+        stats_tracker.ingest_event_with_team(ev, db, now, victim_is_confirmed_ally);
+    }
     match_tracker.ingest_event(ev, db, now, cfg.revenge_min_secs, cfg.revenge_max_secs)
 }
 
@@ -627,13 +781,18 @@ fn sync_disconnected_to_tactical(
     }
 }
 
-/// Independently monitors `events` and `damage` staleness and safely resyncs ONLY when War Thunder
-/// genuinely restarted its non-empty log IDs below our current watermark.
+/// Independently monitors `events` and `damage` staleness and safely resyncs when War Thunder
+/// restarted its log IDs (detected via either `max_id < last_id` OR anchor content/time mismatch!).
+#[allow(clippy::too_many_arguments)]
 fn maybe_resync_stale_cursors(
     client: &mut WtHttpClient,
     hud: &mut HudMsgResponse,
     last_evt_id: &mut u32,
     last_dmg_id: &mut u32,
+    evt_anchor: &mut StreamAnchor,
+    dmg_anchor: &mut StreamAnchor,
+    processed_evt_ids: &mut HashSet<u32>,
+    processed_dmg_ids: &mut HashSet<u32>,
     empty_evt_polls: &mut u32,
     empty_dmg_polls: &mut u32,
 ) {
@@ -663,25 +822,42 @@ fn maybe_resync_stale_cursors(
         *empty_dmg_polls = 0;
     }
 
-    if resync_if_server_ids_restarted(client, last_evt_id, last_dmg_id, check_evt, check_dmg) {
+    if resync_if_server_ids_restarted(
+        client,
+        last_evt_id,
+        last_dmg_id,
+        evt_anchor,
+        dmg_anchor,
+        processed_evt_ids,
+        processed_dmg_ids,
+        check_evt,
+        check_dmg,
+    ) {
         if let Ok(fresh) = client.fetch_hudmsg(*last_evt_id, *last_dmg_id) {
             *hud = fresh;
         }
     }
 }
 
-/// Strictly enforces monotonic ID cursors (`id > last_*_id`) and processes items in chronological order
-/// (`time`, then `damage` vs `events`, then `id`) so no event is ever double-counted or processed
-/// out of order across `events` and `damage`.
+/// Strictly deduplicates every event by its unique `id` (NEVER by `time`!), updates
+/// `last_evt_id = max(id)` / `last_dmg_id = max(id)` strictly AFTER scanning the ENTIRE array,
+/// and sorts chronologically (`time`, `stream`, `id`) so multi-kills in the same second (`time: 120`,
+/// `id: 50, 51, 52`) are ALL processed individually!
+#[allow(clippy::too_many_arguments)]
 fn collect_hud_events(
     hud: &HudMsgResponse,
     last_evt_id: &mut u32,
     last_dmg_id: &mut u32,
+    evt_anchor: &mut StreamAnchor,
+    dmg_anchor: &mut StreamAnchor,
+    processed_evt_ids: &mut HashSet<u32>,
+    processed_dmg_ids: &mut HashSet<u32>,
     db: &TacticalDatabase,
     debug_logger: &mut UnparsedHudLogger,
-) -> Vec<CombatEvent> {
+) -> Vec<ParsedHudEvent> {
     struct TaggedItem<'a> {
         stream: &'static str,
+        is_damage_stream: bool,
         time: u32,
         stream_order: u8,
         id: u32,
@@ -691,22 +867,25 @@ fn collect_hud_events(
 
     let prev_evt_id = *last_evt_id;
     let prev_dmg_id = *last_dmg_id;
-    let mut seen_evt_in_batch: Vec<u32> = Vec::with_capacity(hud.events.len());
-    let mut seen_dmg_in_batch: Vec<u32> = Vec::with_capacity(hud.damage.len());
+    let mut max_evt_id = prev_evt_id;
+    let mut max_dmg_id = prev_dmg_id;
+    let mut next_evt_anchor = *evt_anchor;
+    let mut next_dmg_anchor = *dmg_anchor;
 
     let mut tagged: Vec<TaggedItem<'_>> =
         Vec::with_capacity(hud.events.len() + hud.damage.len());
 
     for evt_item in &hud.events {
-        if evt_item.id <= prev_evt_id || seen_evt_in_batch.contains(&evt_item.id) {
+        if evt_item.id <= prev_evt_id || !processed_evt_ids.insert(evt_item.id) {
             continue;
         }
-        seen_evt_in_batch.push(evt_item.id);
-        if evt_item.id > *last_evt_id {
-            *last_evt_id = evt_item.id;
+        if evt_item.id >= max_evt_id {
+            max_evt_id = evt_item.id;
+            next_evt_anchor = StreamAnchor::from_item(evt_item);
         }
         tagged.push(TaggedItem {
             stream: "events",
+            is_damage_stream: false,
             time: evt_item.time.unwrap_or(0),
             stream_order: 0,
             id: evt_item.id,
@@ -716,15 +895,16 @@ fn collect_hud_events(
     }
 
     for dmg_item in &hud.damage {
-        if dmg_item.id <= prev_dmg_id || seen_dmg_in_batch.contains(&dmg_item.id) {
+        if dmg_item.id <= prev_dmg_id || !processed_dmg_ids.insert(dmg_item.id) {
             continue;
         }
-        seen_dmg_in_batch.push(dmg_item.id);
-        if dmg_item.id > *last_dmg_id {
-            *last_dmg_id = dmg_item.id;
+        if dmg_item.id >= max_dmg_id {
+            max_dmg_id = dmg_item.id;
+            next_dmg_anchor = StreamAnchor::from_item(dmg_item);
         }
         tagged.push(TaggedItem {
             stream: "damage",
+            is_damage_stream: true,
             time: dmg_item.time.unwrap_or(0),
             stream_order: 1,
             id: dmg_item.id,
@@ -733,13 +913,23 @@ fn collect_hud_events(
         });
     }
 
+    // Update watermarks strictly AFTER iterating over the entire arrays
+    *last_evt_id = max_evt_id;
+    *last_dmg_id = max_dmg_id;
+    *evt_anchor = next_evt_anchor;
+    *dmg_anchor = next_dmg_anchor;
+
     tagged.sort_by_key(|t| (t.time, t.stream_order, t.id));
 
     let mut out = Vec::with_capacity(tagged.len());
     for item in tagged {
         if let Some(parsed) = parse_hud_message(item.msg, item.enemy, &db.locale) {
-            out.push(parsed);
-        } else {
+            out.push(ParsedHudEvent {
+                is_damage_stream: item.is_damage_stream,
+                id: item.id,
+                event: parsed,
+            });
+        } else if !is_known_ignored_hud_message(item.msg) {
             debug_logger.log_unparsed(item.stream, item.id, item.enemy, item.msg);
         }
     }
@@ -747,13 +937,37 @@ fn collect_hud_events(
     out
 }
 
-/// Checks `/hudmsg?lastEvt=0&lastDmg=0` to detect if War Thunder genuinely restarted its log IDs
-/// below our current cursor (e.g., delayed ring-buffer clear right after entering a battle).
-/// CRITICAL: Never resets a cursor when the returned stream is empty (avoids false reset & replay!).
+fn stream_restarted_vs_anchor(items: &[HudLogItem], last_id: u32, anchor: StreamAnchor) -> bool {
+    let Some(max_id) = items.iter().map(|x| x.id).max() else {
+        return false;
+    };
+    if last_id > 0 && max_id < last_id {
+        return true;
+    }
+    if anchor.id > 0 && anchor.id == last_id {
+        if let Some(at_anchor) = items.iter().find(|x| x.id == anchor.id) {
+            if fnv1a_hash(&at_anchor.msg) != anchor.msg_hash {
+                return true;
+            }
+            if let (Some(prev_t), Some(cur_t)) = (anchor.time, at_anchor.time) {
+                if cur_t + 5 < prev_t {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resync_if_server_ids_restarted(
     client: &mut WtHttpClient,
     last_evt: &mut u32,
     last_dmg: &mut u32,
+    evt_anchor: &mut StreamAnchor,
+    dmg_anchor: &mut StreamAnchor,
+    processed_evt_ids: &mut HashSet<u32>,
+    processed_dmg_ids: &mut HashSet<u32>,
     check_evt: bool,
     check_dmg: bool,
 ) -> bool {
@@ -762,48 +976,96 @@ fn resync_if_server_ids_restarted(
     };
 
     let mut changed = false;
-    if check_dmg {
-        if let Some(max_dmg) = full.damage.iter().map(|x| x.id).max() {
-            if *last_dmg > 0 && max_dmg < *last_dmg {
-                *last_dmg = 0;
-                changed = true;
-            }
-        }
+    if check_dmg && stream_restarted_vs_anchor(&full.damage, *last_dmg, *dmg_anchor) {
+        *last_dmg = 0;
+        *dmg_anchor = StreamAnchor::default();
+        processed_dmg_ids.clear();
+        changed = true;
     }
-    if check_evt {
-        if let Some(max_evt) = full.events.iter().map(|x| x.id).max() {
-            if *last_evt > 0 && max_evt < *last_evt {
-                *last_evt = 0;
-                changed = true;
-            }
-        }
+    if check_evt && stream_restarted_vs_anchor(&full.events, *last_evt, *evt_anchor) {
+        *last_evt = 0;
+        *evt_anchor = StreamAnchor::default();
+        processed_evt_ids.clear();
+        changed = true;
     }
     changed
 }
 
 /// Keeps hangar watermark synced to discard post-match leftovers while catching any ID reset to `0`.
-fn sync_hangar_cursors(client: &mut WtHttpClient, last_evt: &mut u32, last_dmg: &mut u32) {
+fn sync_hangar_cursors(
+    client: &mut WtHttpClient,
+    last_evt: &mut u32,
+    last_dmg: &mut u32,
+    evt_anchor: &mut StreamAnchor,
+    dmg_anchor: &mut StreamAnchor,
+) {
     if let Ok(full) = client.fetch_hudmsg(0, 0) {
-        let max_evt = full.events.iter().map(|x| x.id).max().unwrap_or(0);
-        let max_dmg = full.damage.iter().map(|x| x.id).max().unwrap_or(0);
-        *last_evt = max_evt;
-        *last_dmg = max_dmg;
+        if let Some(max_e) = full.events.iter().max_by_key(|x| x.id) {
+            *last_evt = max_e.id;
+            *evt_anchor = StreamAnchor::from_item(max_e);
+        } else {
+            *last_evt = 0;
+            *evt_anchor = StreamAnchor::default();
+        }
+        if let Some(max_d) = full.damage.iter().max_by_key(|x| x.id) {
+            *last_dmg = max_d.id;
+            *dmg_anchor = StreamAnchor::from_item(max_d);
+        } else {
+            *last_dmg = 0;
+            *dmg_anchor = StreamAnchor::default();
+        }
     }
 }
 
-fn sync_hangar_chat_cursor(client: &mut WtHttpClient, last_chat_id: &mut u32) {
+fn sync_hangar_chat_cursor(
+    client: &mut WtHttpClient,
+    last_chat_id: &mut u32,
+    chat_anchor: &mut StreamAnchor,
+) {
     if let Ok(full) = client.fetch_gamechat(0) {
-        *last_chat_id = full.iter().map(|x| x.id).max().unwrap_or(0);
+        if let Some(max_c) = full.iter().max_by_key(|x| x.id) {
+            *last_chat_id = max_c.id;
+            *chat_anchor = StreamAnchor::from_chat(max_c);
+        } else {
+            *last_chat_id = 0;
+            *chat_anchor = StreamAnchor::default();
+        }
     }
 }
 
-fn calibrate_battle_entry_chat_cursor(client: &mut WtHttpClient, last_chat_id: &mut u32) {
+fn chat_restarted_vs_anchor(items: &[GameChatItem], last_id: u32, anchor: StreamAnchor) -> bool {
+    let Some(max_id) = items.iter().map(|x| x.id).max() else {
+        return false;
+    };
+    if last_id > 0 && max_id < last_id {
+        return true;
+    }
+    if anchor.id > 0 && anchor.id == last_id {
+        if let Some(at_anchor) = items.iter().find(|x| x.id == anchor.id) {
+            if fnv1a_hash(&at_anchor.msg) != anchor.msg_hash {
+                return true;
+            }
+            if let (Some(prev_t), Some(cur_t)) = (anchor.time, at_anchor.time) {
+                if cur_t + 5 < prev_t {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn calibrate_battle_entry_chat_cursor(
+    client: &mut WtHttpClient,
+    last_chat_id: &mut u32,
+    chat_anchor: &mut StreamAnchor,
+) {
     let Ok(full) = client.fetch_gamechat(0) else {
         return;
     };
-    let max_id = full.iter().map(|x| x.id).max().unwrap_or(0);
-    if max_id < *last_chat_id {
+    if chat_restarted_vs_anchor(&full, *last_chat_id, *chat_anchor) {
         *last_chat_id = 0;
+        *chat_anchor = StreamAnchor::default();
     } else if *last_chat_id == 0 {
         let mut stale_watermark = 0u32;
         if let Some(last_time) = full.last().and_then(|x| x.time) {
@@ -822,6 +1084,7 @@ fn calibrate_battle_entry_chat_cursor(client: &mut WtHttpClient, last_chat_id: &
 fn poll_gamechat_incremental(
     client: &mut WtHttpClient,
     last_chat_id: &mut u32,
+    chat_anchor: &mut StreamAnchor,
     empty_chat_polls: &mut u32,
 ) -> Result<Vec<GameChatItem>, ()> {
     let mut items = client.fetch_gamechat(*last_chat_id)?;
@@ -830,11 +1093,10 @@ fn poll_gamechat_incremental(
         if *last_chat_id > 0 && *empty_chat_polls >= EMPTY_POLLS_BEFORE_RESYNC {
             *empty_chat_polls = 0;
             if let Ok(full) = client.fetch_gamechat(0) {
-                if let Some(max_id) = full.iter().map(|x| x.id).max() {
-                    if max_id < *last_chat_id {
-                        *last_chat_id = 0;
-                        items = full;
-                    }
+                if chat_restarted_vs_anchor(&full, *last_chat_id, *chat_anchor) {
+                    *last_chat_id = 0;
+                    *chat_anchor = StreamAnchor::default();
+                    items = full;
                 }
             }
         }
@@ -843,36 +1105,42 @@ fn poll_gamechat_incremental(
     }
 
     let prev = *last_chat_id;
+    let mut max_id = prev;
+    let mut next_anchor = *chat_anchor;
     let mut fresh = Vec::with_capacity(items.len());
     for item in items {
         if item.id <= prev {
             continue;
         }
-        if item.id > *last_chat_id {
-            *last_chat_id = item.id;
+        if item.id >= max_id {
+            max_id = item.id;
+            next_anchor = StreamAnchor::from_chat(&item);
         }
         fresh.push(item);
     }
+    *last_chat_id = max_id;
+    *chat_anchor = next_anchor;
     Ok(fresh)
 }
 
 /// Calibrates cursors once when a candidate map first loads:
-/// - If server IDs reset below our watermark, resets to `0` so all events of the new battle are read.
+/// - If server IDs reset OR the item at `last_id` changed (new match started with IDs >= old `last_id`),
+///   resets cursor to `0` so NO early kills/deaths of the new battle are ever skipped!
 /// - If server kept an old-match ring buffer with stale high timestamps, advances past stale items.
 fn calibrate_battle_entry_cursors(
     client: &mut WtHttpClient,
     last_evt: &mut u32,
     last_dmg: &mut u32,
+    evt_anchor: &mut StreamAnchor,
+    dmg_anchor: &mut StreamAnchor,
 ) {
     let Ok(full) = client.fetch_hudmsg(0, 0) else {
         return;
     };
 
-    let max_dmg = full.damage.iter().map(|x| x.id).max().unwrap_or(0);
-    let max_evt = full.events.iter().map(|x| x.id).max().unwrap_or(0);
-
-    if max_dmg < *last_dmg {
+    if stream_restarted_vs_anchor(&full.damage, *last_dmg, *dmg_anchor) {
         *last_dmg = 0;
+        *dmg_anchor = StreamAnchor::default();
     } else if *last_dmg == 0 {
         let mut stale_watermark = 0u32;
         if let Some(last_time) = full.damage.last().and_then(|x| x.time) {
@@ -887,8 +1155,9 @@ fn calibrate_battle_entry_cursors(
         *last_dmg = stale_watermark;
     }
 
-    if max_evt < *last_evt {
+    if stream_restarted_vs_anchor(&full.events, *last_evt, *evt_anchor) {
         *last_evt = 0;
+        *evt_anchor = StreamAnchor::default();
     } else if *last_evt == 0 {
         let mut stale_evt_watermark = 0u32;
         if let Some(last_time) = full.events.last().and_then(|x| x.time) {
@@ -904,16 +1173,36 @@ fn calibrate_battle_entry_cursors(
     }
 }
 
-fn merge_cue(current: Option<SoundCueKind>, next: SoundCueKind) -> Option<SoundCueKind> {
-    match (current, next) {
-        (Some(SoundCueKind::RevengeThreat), _) | (_, SoundCueKind::RevengeThreat) => {
-            Some(SoundCueKind::RevengeThreat)
-        }
-        (Some(SoundCueKind::CasOrNukeDetected), _) | (_, SoundCueKind::CasOrNukeDetected) => {
-            Some(SoundCueKind::CasOrNukeDetected)
-        }
-        (_, other) => Some(other),
+fn is_cue_audible(cfg: &AppConfig, cue: SoundCueKind) -> bool {
+    if !cfg.sound_enabled {
+        return false;
     }
+    let rule = cfg.alert_rule(cue);
+    rule.enabled && rule.sound_enabled
+}
+
+/// Filters candidate cues against user alert toggles BEFORE priority merging so a disabled or
+/// muted higher-priority alert never swallows an enabled lower-priority alert!
+fn merge_enabled_cues(
+    mut current: Option<SoundCueKind>,
+    candidates: &[SoundCueKind],
+    cfg: &AppConfig,
+) -> Option<SoundCueKind> {
+    for &next in candidates {
+        if !is_cue_audible(cfg, next) {
+            continue;
+        }
+        current = match (current, next) {
+            (Some(SoundCueKind::RevengeThreat), _) | (_, SoundCueKind::RevengeThreat) => {
+                Some(SoundCueKind::RevengeThreat)
+            }
+            (Some(SoundCueKind::CasOrNukeDetected), _) | (_, SoundCueKind::CasOrNukeDetected) => {
+                Some(SoundCueKind::CasOrNukeDetected)
+            }
+            (_, other) => Some(other),
+        };
+    }
+    current
 }
 
 fn observe_local_vehicle_from_event(
@@ -984,6 +1273,8 @@ fn handle_worker_cmd(
         WorkerCommand::ReloadDatabases => {
             *db = TacticalDatabase::load();
             *loadout_db = LoadoutDatabase::load();
+            let sounds_dir = AppConfig::app_data_dir().join("sounds");
+            *sound_engine = SoundEngine::new(Some(&sounds_dir));
             match_tracker.reclassify_all(db);
         }
         WorkerCommand::ResetSession => {
@@ -1071,10 +1362,14 @@ mod tests {
 
     #[test]
     fn collect_hud_events_enforces_monotonic_ids_and_chronological_order() {
-        let db = TacticalDatabase::load();
+        let db = TacticalDatabase::load_embedded_defaults();
         let mut logger = UnparsedHudLogger::new();
         let mut last_evt = 10u32;
         let mut last_dmg = 20u32;
+        let mut evt_anchor = StreamAnchor::default();
+        let mut dmg_anchor = StreamAnchor::default();
+        let mut seen_evt = HashSet::new();
+        let mut seen_dmg = HashSet::new();
 
         let hud = HudMsgResponse {
             events: vec![
@@ -1111,11 +1406,99 @@ mod tests {
             ],
         };
 
-        let parsed = collect_hud_events(&hud, &mut last_evt, &mut last_dmg, &db, &mut logger);
+        let parsed = collect_hud_events(
+            &hud,
+            &mut last_evt,
+            &mut last_dmg,
+            &mut evt_anchor,
+            &mut dmg_anchor,
+            &mut seen_evt,
+            &mut seen_dmg,
+            &db,
+            &mut logger,
+        );
         assert_eq!(last_evt, 10);
         assert_eq!(last_dmg, 22);
         assert_eq!(parsed.len(), 2);
-        assert!(matches!(parsed[0], CombatEvent::CriticalOrFire { .. }));
-        assert!(matches!(parsed[1], CombatEvent::Kill { .. }));
+        assert!(matches!(parsed[0].event, CombatEvent::CriticalOrFire { .. }));
+        assert!(matches!(parsed[1].event, CombatEvent::Kill { .. }));
+    }
+
+    #[test]
+    fn multikill_in_same_second_counts_all_unique_ids_in_match_and_session() {
+        let db = TacticalDatabase::load_embedded_defaults();
+        let mut logger = UnparsedHudLogger::new();
+        let mut last_evt = 0u32;
+        let mut last_dmg = 49u32;
+        let mut evt_anchor = StreamAnchor::default();
+        let mut dmg_anchor = StreamAnchor::default();
+        let mut seen_evt = HashSet::new();
+        let mut seen_dmg = HashSet::new();
+
+        // Exact scenario: bomb/rocket triple-kill at the exact same second (`time: 120`, `id: 50, 51, 52`)
+        let hud = HudMsgResponse {
+            events: vec![],
+            damage: vec![
+                HudLogItem {
+                    id: 50,
+                    msg: "=EREST= Miltunya (Су-25СМ3) уничтожил EnemyOne (M1A2)".into(),
+                    time: Some(120),
+                    ..Default::default()
+                },
+                HudLogItem {
+                    id: 51,
+                    msg: "=EREST= Miltunya (Су-25СМ3) уничтожил EnemyTwo (ADATS)".into(),
+                    time: Some(120),
+                    ..Default::default()
+                },
+                HudLogItem {
+                    id: 52,
+                    msg: "=EREST= Miltunya (Су-25СМ3) уничтожил EnemyThree (Leopard 2A7V)".into(),
+                    time: Some(120),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let parsed = collect_hud_events(
+            &hud,
+            &mut last_evt,
+            &mut last_dmg,
+            &mut evt_anchor,
+            &mut dmg_anchor,
+            &mut seen_evt,
+            &mut seen_dmg,
+            &db,
+            &mut logger,
+        );
+        assert_eq!(last_dmg, 52);
+        assert_eq!(parsed.len(), 3);
+
+        let mut stats = StatsTracker::with_storage_path("Miltunya", None);
+        let t0 = Instant::now();
+        stats.begin_new_match("gen1@100".into(), "gen1:4000x4000:abc".into(), 100);
+
+        for pev in &parsed {
+            stats.ingest_event_with_team(&pev.event, &db, t0, false);
+        }
+
+        assert_eq!(stats.current.kills, 3, "match kills must equal 3");
+        assert_eq!(stats.session.total_kills, 3, "session kills must equal 3");
+
+        // Re-delivering the exact same batch MUST NOT double-count (strict unique ID dedup)
+        let replay = collect_hud_events(
+            &hud,
+            &mut last_evt,
+            &mut last_dmg,
+            &mut evt_anchor,
+            &mut dmg_anchor,
+            &mut seen_evt,
+            &mut seen_dmg,
+            &db,
+            &mut logger,
+        );
+        assert!(replay.is_empty());
+        assert_eq!(stats.current.kills, 3);
+        assert_eq!(stats.session.total_kills, 3);
     }
 }

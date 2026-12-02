@@ -1,4 +1,4 @@
-use crate::config::vehicle_db::LocalePatterns;
+use crate::config::vehicle_db::{LocalePatterns, VehicleDomainHint};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorUnit {
@@ -18,6 +18,7 @@ pub enum CombatEvent {
         attacker: ActorUnit,
         victim: ActorUnit,
         api_enemy_flag: bool,
+        victim_domain_hint: Option<VehicleDomainHint>,
     },
     CriticalOrFire {
         attacker: ActorUnit,
@@ -32,6 +33,7 @@ pub enum CombatEvent {
     SelfDeath {
         victim: ActorUnit,
         api_enemy_flag: bool,
+        victim_domain_hint: Option<VehicleDomainHint>,
     },
     ZoneCapture {
         actor: Option<ActorUnit>,
@@ -120,7 +122,10 @@ pub fn extract_clean_short_nick(raw: &str) -> String {
         }
     }
 
+    // Strip clan tag BEFORE stripping `*`/`•`/`⋇` platform markers so `*8a* Nick` squadron tags aren't broken!
+    s = strip_leading_clan_tag(s);
     s = s.trim_start_matches(is_platform_prefix_glyph).trim_start();
+    // Run once more in case a platform icon preceded a clan tag (e.g. `\u{F055}[CLAN] Nick`)
     s = strip_leading_clan_tag(s);
     s = s.trim_start_matches(is_platform_prefix_glyph).trim_start();
 
@@ -193,16 +198,20 @@ fn strip_leading_clan_tag(s: &str) -> &str {
         }
     }
 
-    // 2. Symmetric delimiter squadron tags: e.g. `=EREST= Miltunya`, `=EREST=Miltunya`, `-TAG- Nick`, `^TAG^ Nick`
-    // Exclude `_` because underscores are standard nickname characters (e.g. `_Shadow_99`).
+    // 2. Symmetric delimiter squadron tags: e.g. `=EREST= Miltunya`, `=EREST=Miltunya`, `*8a* Nick`, `-TAG- Nick`, `^TAG^ Nick`
+    // Exclude `_` (standard nickname char) and require whitespace after closing delimiter except for `=`
+    // so nicknames like `-_-Shadow-_-` are never mangled.
     if !first_ch.is_alphanumeric() && !first_ch.is_whitespace() && first_ch != '_' {
         for (idx, ch) in chars {
             if ch == first_ch {
                 let inner = &s[first_ch.len_utf8()..idx];
                 let inner_len = inner.chars().count();
-                let after = s[idx + ch.len_utf8()..].trim_start();
+                let raw_after = &s[idx + ch.len_utf8()..];
+                let has_sep_space = raw_after.starts_with(char::is_whitespace);
+                let after = raw_after.trim_start();
                 if (1..=10).contains(&inner_len)
                     && !inner.contains(' ')
+                    && (has_sep_space || first_ch == '=')
                     && after.chars().count() >= 2
                 {
                     return after;
@@ -382,25 +391,60 @@ fn extract_leading_actor_candidates(clean: &str) -> Vec<(ActorUnit, &str)> {
     out
 }
 
+fn infer_domain_hint_from_kill_verb(verb_lc: &str) -> Option<VehicleDomainHint> {
+    if verb_lc.contains("сбил") || verb_lc.contains("shot down") {
+        Some(VehicleDomainHint::Air)
+    } else if verb_lc.contains("потопил") || verb_lc.contains("sunk") {
+        Some(VehicleDomainHint::Naval)
+    } else {
+        None
+    }
+}
+
+fn infer_domain_hint_from_death_text(text_lc: &str) -> Option<VehicleDomainHint> {
+    if text_lc.contains("самолёт")
+        || text_lc.contains("самолет")
+        || text_lc.contains("вертолёт")
+        || text_lc.contains("вертолет")
+        || text_lc.contains("разбился")
+        || text_lc.contains("сбит")
+        || text_lc.contains("aircraft")
+        || text_lc.contains("helicopter")
+        || text_lc.contains("crashed")
+        || text_lc.contains("shot down")
+    {
+        Some(VehicleDomainHint::Air)
+    } else if text_lc.contains("корабль")
+        || text_lc.contains("затонул")
+        || text_lc.contains("потоплен")
+        || text_lc.contains("ship")
+        || text_lc.contains("sunk")
+    {
+        Some(VehicleDomainHint::Naval)
+    } else if text_lc.contains("танк") || text_lc.contains("tank") {
+        Some(VehicleDomainHint::Ground)
+    } else {
+        None
+    }
+}
+
+pub fn is_known_ignored_hud_message(msg: &str) -> bool {
+    msg.contains("NET_PLAYER_DISCONNECT_FROM_GAME")
+}
+
 pub fn parse_hud_message(
     msg: &str,
     api_enemy_flag: bool,
     locale: &LocalePatterns,
 ) -> Option<CombatEvent> {
     let clean = sanitize_hud_text(msg);
-    if clean.is_empty() {
+    if clean.is_empty() || is_known_ignored_hud_message(&clean) {
         return None;
     }
 
-    // Internal Dagor duplicate immediately following `<Player> потерял связь` — skip cleanly
-    if clean.contains("NET_PLAYER_DISCONNECT_FROM_GAME") {
-        return None;
-    }
-
-    // 1. Two-party Kill events: `<Attacker (Veh)> <kill_verb> <Victim (Veh)>`
-    //    Also handles:
-    //    - Active-voice AI/AAA/Artillery kills: `ПВО сбило <Victim (Veh)>` -> `SelfDeath`
-    //    - Player destroying AI/weapon/missile: `<Attacker (Veh)> уничтожил weapons/...` -> `PlayerSpottedAlive`
+    // 1a. Pass 1 — Two-party Kill events: `<Attacker (Veh)> <kill_verb> <Victim (Veh)>`
+    //     Run across ALL kill_verbs before checking plain AI kills so a player nick containing
+    //     another verb can never hijack a real two-party kill!
     for verb in &locale.kill_verbs {
         let verb_lc = verb.to_lowercase();
         let pattern_with_paren = format!(") {} ", verb_lc);
@@ -413,6 +457,7 @@ pub fn parse_hud_message(
                         attacker,
                         victim,
                         api_enemy_flag,
+                        victim_domain_hint: infer_domain_hint_from_kill_verb(&verb_lc),
                     });
                 }
                 // Attacker destroyed an AI unit, drone, or missile -> spots attacker alive in vehicle!
@@ -422,8 +467,11 @@ pub fn parse_hud_message(
                 });
             }
         }
+    }
 
-        // Active-voice AI/AAA/Artillery kill without `(Vehicle)` on the attacker side
+    // 1b. Pass 2 — Active-voice AI/AAA/Artillery kills without `(Vehicle)` on the attacker side
+    for verb in &locale.kill_verbs {
+        let verb_lc = verb.to_lowercase();
         let pattern_plain = format!(" {} ", verb_lc);
         if let Some((start, end)) = find_ci_span(&clean, &pattern_plain) {
             let left = clean[..start].trim();
@@ -433,6 +481,7 @@ pub fn parse_hud_message(
                     return Some(CombatEvent::SelfDeath {
                         victim,
                         api_enemy_flag,
+                        victim_domain_hint: infer_domain_hint_from_kill_verb(&verb_lc),
                     });
                 }
             }
@@ -470,7 +519,9 @@ pub fn parse_hud_message(
             let assistant = extract_actor_unit(left);
             let victim = extract_actor_unit(right);
             return Some(CombatEvent::DirectAssist {
-                involves_local_player_hint: assistant.is_none(),
+                // Only infer local player when no subject precedes the assist keyword
+                // (prevents attributing another player's un-parenthesized assist to local player!)
+                involves_local_player_hint: assistant.is_none() && left.is_empty(),
                 assistant,
                 victim,
             });
@@ -479,13 +530,15 @@ pub fn parse_hud_message(
 
     // 4. Single-party Crash / Bail-Out / Wrecked / Drowned / Burned Down / AI-Killed events
     for suffix in &locale.self_death_suffixes {
-        let pat = format!(") {}", suffix.to_lowercase());
+        let suffix_lc = suffix.to_lowercase();
+        let pat = format!(") {}", suffix_lc);
         if let Some(prefix) = strip_suffix_ci(&clean, &pat) {
             let actor_slice = &clean[..prefix.len() + 1];
             if let Some(victim) = extract_actor_unit(actor_slice) {
                 return Some(CombatEvent::SelfDeath {
                     victim,
                     api_enemy_flag,
+                    victim_domain_hint: infer_domain_hint_from_death_text(&suffix_lc),
                 });
             }
         }
@@ -507,6 +560,7 @@ pub fn parse_hud_message(
             return Some(CombatEvent::SelfDeath {
                 victim: victim.clone(),
                 api_enemy_flag,
+                victim_domain_hint: infer_domain_hint_from_death_text(&rem_lc),
             });
         }
     }
@@ -608,9 +662,34 @@ mod tests {
             normalize_player_identity("=TRgK= ⋇Fenrisulfr38110"),
             "fenrisulfr38110"
         );
-        // Underscore-wrapped nicknames must NOT be corrupted by clan-tag stripping
+        // Underscore-wrapped & punctuation-wrapped nicknames must NOT be corrupted by clan-tag stripping;
+        // `*8a* Nick` squadron tags MUST be stripped cleanly before `*` platform prefix removal!
         assert_eq!(normalize_player_identity("_Shadow_99"), "_shadow_99");
         assert_eq!(normalize_player_identity("[CLAN] _Shadow_99"), "_shadow_99");
+        assert_eq!(
+            normalize_player_identity("*8a* voidwalkerxviivi"),
+            "voidwalkerxviivi"
+        );
+        assert_eq!(normalize_player_identity("-_-Shadow-_-"), "-_-shadow-_-");
+        assert_eq!(
+            normalize_player_identity("[CLAN] -_-Shadow-_-"),
+            "-_-shadow-_-"
+        );
+
+        // `сбил` / `shot down` MUST attach `Some(VehicleDomainHint::Air)`
+        let air_kill = parse_hud_message(
+            "Miltunya (Панцирь-С1) сбил EnemyPilot (AD-4)",
+            false,
+            &locale,
+        )
+        .expect("must parse air kill");
+        assert!(matches!(
+            air_kill,
+            CombatEvent::Kill {
+                victim_domain_hint: Some(VehicleDomainHint::Air),
+                ..
+            }
+        ));
     }
 
     #[test]

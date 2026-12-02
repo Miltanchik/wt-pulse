@@ -167,11 +167,14 @@
   ],
   "award_verbs": [
     "получил ",
+    "применил ядерное оружие",
     "ударил первым",
     "нанёс последний удар",
     "нанес последний удар",
     "achieved ",
     "received ",
+    "deployed a nuclear weapon",
+    "launched a nuclear weapon",
     "first strike",
     "final blow"
   ]

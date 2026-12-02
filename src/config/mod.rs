@@ -130,9 +130,15 @@ pub fn vk_to_name(vk: u32) -> String {
     }
 }
 
+fn legacy_config_schema() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Missing `config_schema` in legacy v1 JSON deserializes as `1` so v1→v2→v3 migrations run cleanly.
+    #[serde(default = "legacy_config_schema")]
     pub config_schema: u32,
     pub player_nickname: String,
     /// Background container alpha: `0.0` = 100% pure transparent HUD (default)
@@ -293,13 +299,19 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_file_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
-                let migrated = cfg.migrate_if_needed();
-                cfg.clamp_values();
-                if migrated {
-                    let _ = cfg.save();
+            match serde_json::from_str::<Self>(&raw) {
+                Ok(mut cfg) => {
+                    let migrated = cfg.migrate_if_needed();
+                    cfg.clamp_values();
+                    if migrated {
+                        let _ = cfg.save();
+                    }
+                    return cfg;
                 }
-                return cfg;
+                Err(_) if !raw.trim().is_empty() => {
+                    let _ = fs::copy(&path, path.with_extension("json.corrupt.bak"));
+                }
+                Err(_) => {}
             }
         }
         let default_cfg = Self::default();
@@ -314,8 +326,11 @@ impl AppConfig {
         let final_path = dir.join("config.json");
         let serialized = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&tmp_path, serialized)?;
-        fs::rename(&tmp_path, &final_path)?;
+        fs::write(&tmp_path, &serialized)?;
+        if fs::rename(&tmp_path, &final_path).is_err() {
+            fs::write(&final_path, &serialized)?;
+            let _ = fs::remove_file(&tmp_path);
+        }
         Ok(())
     }
 
@@ -330,7 +345,10 @@ impl AppConfig {
         self.sound_cas_nuke = self.alert_cas_nuke.enabled && self.alert_cas_nuke.sound_enabled;
         self.sound_revenge = self.alert_revenge.enabled && self.alert_revenge.sound_enabled;
         self.revenge_min_secs = self.revenge_min_secs.clamp(5, 45);
-        self.revenge_max_secs = self.revenge_max_secs.clamp(30, 180);
+        self.revenge_max_secs = self
+            .revenge_max_secs
+            .clamp(30, 180)
+            .max(self.revenge_min_secs + 10);
         self.pos_kda_hud.0 = self.pos_kda_hud.0.clamp(0.0, 0.94);
         self.pos_kda_hud.1 = self.pos_kda_hud.1.clamp(0.0, 0.94);
         self.pos_session_stats.0 = self.pos_session_stats.0.clamp(0.0, 0.94);

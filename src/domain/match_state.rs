@@ -217,12 +217,9 @@ impl MatchStateMachine {
                             .as_ref()
                             .map(|m| m.has_real_objectives())
                             .unwrap_or(false);
-                        if mission_status == "running" && (has_real_obj || state_valid) {
-                            let prev_outcome = if !self.outcome_emitted_for_match {
-                                outcome
-                            } else {
-                                None
-                            };
+                        // Require real mission objectives (never treat objective-less Test Drive as SwitchedMatch!)
+                        if mission_status == "running" && has_real_obj {
+                            let prev_outcome = None;
                             let fingerprint = build_match_fingerprint(&map_info, mission.as_ref());
                             let match_id = format!("{}@{}", fingerprint, now_unix);
                             self.active_match_id = Some(match_id.clone());
@@ -385,11 +382,16 @@ fn build_match_fingerprint(map_info: &MapInfoResponse, mission: Option<&MissionR
         Some(g) if g > 0 => format!("gen{}", g),
         _ => "gen0".to_string(),
     };
+    let grid_part = format!(
+        "{}x{}",
+        map_info.grid_size[0].round() as i64,
+        map_info.grid_size[1].round() as i64
+    );
     let mission_part = mission
         .map(|m| m.mission_fingerprint())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "noobj".to_string());
-    format!("{}:{}", gen_part, mission_part)
+    format!("{}:{}:{}", gen_part, grid_part, mission_part)
 }
 
 #[cfg(test)]

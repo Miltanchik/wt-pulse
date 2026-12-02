@@ -38,8 +38,9 @@ impl WtHttpClient {
             .map_err(|_| ())?;
 
         self.read_buf.clear();
+        // Long sessions can return >512 KB on `/hudmsg?lastEvt=0&lastDmg=0` dumps; allow up to 8 MB
         resp.into_reader()
-            .take(512 * 1024)
+            .take(8 * 1024 * 1024)
             .read_to_end(&mut self.read_buf)
             .map_err(|_| ())?;
 

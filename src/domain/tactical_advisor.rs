@@ -215,8 +215,9 @@ impl TacticalAdvisor {
         if trimmed.is_empty() {
             return;
         }
-        let key = normalize_vehicle_key(trimmed);
-        if key.is_empty() || self.last_active_vehicle_key.as_deref() == Some(key.as_str()) {
+        // When `/indicators` (`army_hint.is_some()`) already recorded our active vehicle for this life,
+        // do not let localized `/hudmsg` strings (`army_hint.is_none()`) create a ping-pong duplicate spawn!
+        if army_hint.is_none() && self.last_active_vehicle_key.is_some() {
             return;
         }
 
@@ -224,6 +225,10 @@ impl TacticalAdvisor {
             .find_vehicle(trimmed)
             .map(|p| p.canonical_name.clone())
             .unwrap_or_else(|| trimmed.to_string());
+        let key = normalize_vehicle_key(&display_name);
+        if key.is_empty() || self.last_active_vehicle_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
         let class = classify_vehicle_class(&display_name, army_hint, tactical_db, loadout_db);
         let used_backup = self.spawn_log.iter().any(|e| e.vehicle_key == key);
 
@@ -266,20 +271,19 @@ impl TacticalAdvisor {
         self.last_active_vehicle_key = None;
     }
 
-    /// Detects scouting / intelligence activity from `/hudmsg` lines.
+    /// Detects scouting / intelligence activity from `/hudmsg` lines strictly for the local player.
     pub fn observe_hud_text_for_scouting(&mut self, raw_msg: &str, my_canonical_nick: &str) {
-        let lc = raw_msg.to_lowercase();
+        let clean = crate::domain::parser::sanitize_hud_text(raw_msg);
+        let lc = clean.to_lowercase();
         let is_scout_msg = lc.contains("разведданн")
             || lc.contains("по разведке")
-            || lc.contains("разведк")
             || lc.contains("intelligence")
             || lc.contains("scouted");
 
         if !is_scout_msg {
             return;
         }
-        if my_canonical_nick.is_empty() || lc.contains(my_canonical_nick) || self.played_scout_lt_or_uav
-        {
+        if my_canonical_nick.is_empty() || lc.contains(my_canonical_nick) {
             self.played_scout_lt_or_uav = true;
             self.scout_events_count = self.scout_events_count.saturating_add(1);
         }

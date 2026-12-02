@@ -142,10 +142,11 @@ impl LoadoutDatabase {
         let defaults: LoadoutFileSchema = serde_json::from_str(DEFAULT_LOADOUT_PRESETS_JSON)
             .expect("embedded loadout_presets.json must be valid");
         for def in defaults.vehicles {
+            let def_key = normalize_vehicle_key(&def.canonical_name);
             if !parsed
                 .vehicles
                 .iter()
-                .any(|v| v.canonical_name.eq_ignore_ascii_case(&def.canonical_name))
+                .any(|v| normalize_vehicle_key(&v.canonical_name) == def_key)
             {
                 parsed.vehicles.push(def);
             }

@@ -26,8 +26,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_INTERNET_SCHEME, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -102,6 +102,7 @@ pub struct UpdateManager {
     state: Arc<Mutex<UpdateSnapshot>>,
     checking: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     startup_triggered: AtomicBool,
 }
 
@@ -112,8 +113,13 @@ impl UpdateManager {
             state: Arc::new(Mutex::new(UpdateSnapshot::default())),
             checking: Arc::new(AtomicBool::new(false)),
             downloading: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             startup_triggered: AtomicBool::new(false),
         }
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
     }
 
     pub fn snapshot(&self) -> UpdateSnapshot {
@@ -131,11 +137,12 @@ impl UpdateManager {
         let state = Arc::clone(&self.state);
         let checking = Arc::clone(&self.checking);
         let downloading = Arc::clone(&self.downloading);
+        let shutdown = Arc::clone(&self.shutdown);
         let hwnd_raw = self.hwnd_raw;
 
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(STARTUP_CHECK_DELAY_MS));
-            if downloading.load(Ordering::SeqCst) {
+            if shutdown.load(Ordering::SeqCst) || downloading.load(Ordering::SeqCst) {
                 return;
             }
             if checking
@@ -144,15 +151,15 @@ impl UpdateManager {
             {
                 return;
             }
-            run_check_core(&state, hwnd_raw, false);
+            run_check_core(&state, hwnd_raw, &shutdown, false);
             checking.store(false, Ordering::SeqCst);
-            notify_ui(hwnd_raw, WM_APP_UPDATER_CHANGED);
+            notify_ui(hwnd_raw, &shutdown, WM_APP_UPDATER_CHANGED);
         });
     }
 
     /// Manual check triggered by the user clicking «Проверить обновления».
     pub fn check_for_updates_async(&self) {
-        if self.downloading.load(Ordering::SeqCst) {
+        if self.shutdown.load(Ordering::SeqCst) || self.downloading.load(Ordering::SeqCst) {
             return;
         }
         if self
@@ -168,21 +175,25 @@ impl UpdateManager {
             g.status_text = "Проверка...".to_string();
             g.error_text.clear();
         }
-        notify_ui(self.hwnd_raw, WM_APP_UPDATER_CHANGED);
+        notify_ui(self.hwnd_raw, &self.shutdown, WM_APP_UPDATER_CHANGED);
 
         let state = Arc::clone(&self.state);
         let checking = Arc::clone(&self.checking);
+        let shutdown = Arc::clone(&self.shutdown);
         let hwnd_raw = self.hwnd_raw;
 
         thread::spawn(move || {
-            run_check_core(&state, hwnd_raw, true);
+            run_check_core(&state, hwnd_raw, &shutdown, true);
             checking.store(false, Ordering::SeqCst);
-            notify_ui(hwnd_raw, WM_APP_UPDATER_CHANGED);
+            notify_ui(hwnd_raw, &shutdown, WM_APP_UPDATER_CHANGED);
         });
     }
 
     /// Downloads the installer with progress updates, validates PE + SHA-256, launches it, and requests clean exit.
     pub fn start_download_and_apply_async(&self) {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
         if self
             .downloading
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -198,7 +209,7 @@ impl UpdateManager {
                     g.state = UpdateCheckState::Error;
                     g.error_text = "Ссылка на установщик не найдена в релизе.".to_string();
                     g.status_text = g.error_text.clone();
-                    notify_ui(self.hwnd_raw, WM_APP_UPDATER_CHANGED);
+                    notify_ui(self.hwnd_raw, &self.shutdown, WM_APP_UPDATER_CHANGED);
                     return;
                 }
                 g.state = UpdateCheckState::Downloading;
@@ -216,16 +227,18 @@ impl UpdateManager {
                 return;
             }
         };
-        notify_ui(self.hwnd_raw, WM_APP_UPDATER_CHANGED);
+        notify_ui(self.hwnd_raw, &self.shutdown, WM_APP_UPDATER_CHANGED);
 
         let state = Arc::clone(&self.state);
         let downloading = Arc::clone(&self.downloading);
+        let shutdown = Arc::clone(&self.shutdown);
         let hwnd_raw = self.hwnd_raw;
 
         thread::spawn(move || {
             let res = download_and_install_core(
                 &state,
                 hwnd_raw,
+                &shutdown,
                 &download_url,
                 &expected_sha,
                 &version_label,
@@ -237,15 +250,15 @@ impl UpdateManager {
                     g.status_text = err_msg;
                 }
                 downloading.store(false, Ordering::SeqCst);
-                notify_ui(hwnd_raw, WM_APP_UPDATER_CHANGED);
+                notify_ui(hwnd_raw, &shutdown, WM_APP_UPDATER_CHANGED);
             }
             // On success, WM_APP_UPDATER_RESTART is posted and the process exits cleanly.
         });
     }
 }
 
-fn notify_ui(hwnd_raw: isize, msg: u32) {
-    if hwnd_raw != 0 {
+fn notify_ui(hwnd_raw: isize, shutdown: &AtomicBool, msg: u32) {
+    if hwnd_raw != 0 && !shutdown.load(Ordering::SeqCst) {
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut c_void);
             let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
@@ -282,7 +295,15 @@ struct GithubAssetDto {
     browser_download_url: String,
 }
 
-fn run_check_core(state: &Arc<Mutex<UpdateSnapshot>>, hwnd_raw: isize, is_manual: bool) {
+fn run_check_core(
+    state: &Arc<Mutex<UpdateSnapshot>>,
+    hwnd_raw: isize,
+    shutdown: &AtomicBool,
+    is_manual: bool,
+) {
+    if shutdown.load(Ordering::SeqCst) {
+        return;
+    }
     let api_url = format!(
         "https://api.github.com/repos/{}/{}/releases/latest",
         APP_REPO_OWNER, APP_REPO_NAME
@@ -384,28 +405,47 @@ fn run_check_core(state: &Arc<Mutex<UpdateSnapshot>>, hwnd_raw: isize, is_manual
     let (setup_asset_name, download_url) = pick_installer_asset(&release.assets)
         .unwrap_or_else(|| (String::new(), String::new()));
 
-    // Optionally fetch SHA256SUMS.txt asset if attached to the release (same pattern as DynamicIsland)
+    // If a release tag exists before CI finishes uploading the `.exe` installer, do not show a broken Update button
+    if download_url.is_empty() {
+        if is_manual {
+            set_error(
+                state,
+                format!("Релиз v{} ещё собирается на GitHub. Повторите через минуту.", clean_tag),
+            );
+        }
+        return;
+    }
+
+    // Fetch SHA256SUMS.txt if attached to the release — if attached, do NOT silently skip verification on error!
     let mut expected_sha256 = String::new();
-    if !setup_asset_name.is_empty() {
-        if let Some(sums_url) = release
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-            .map(|a| a.browser_download_url.as_str())
-        {
-            if let Ok(sums_resp) = winhttp_get_bytes(
-                sums_url,
-                "text/plain, */*",
-                CHECK_CONNECT_TIMEOUT_MS,
-                CHECK_RECEIVE_TIMEOUT_MS,
-                64 * 1024,
-            ) {
-                if sums_resp.status_code == 200 {
-                    if let Ok(sums_txt) = String::from_utf8(sums_resp.body) {
-                        expected_sha256 =
-                            extract_sha256_for_file(&sums_txt, &setup_asset_name).unwrap_or_default();
-                    }
+    if let Some(sums_url) = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.as_str())
+    {
+        let fetched = winhttp_get_bytes(
+            sums_url,
+            "text/plain, */*",
+            CHECK_CONNECT_TIMEOUT_MS,
+            CHECK_RECEIVE_TIMEOUT_MS,
+            64 * 1024,
+        )
+        .ok()
+        .filter(|r| r.status_code == 200)
+        .and_then(|r| String::from_utf8(r.body).ok())
+        .and_then(|txt| extract_sha256_for_file(&txt, &setup_asset_name));
+
+        match fetched {
+            Some(hash) => expected_sha256 = hash,
+            None => {
+                if is_manual {
+                    set_error(
+                        state,
+                        "Не удалось проверить SHA256SUMS.txt релиза. Повторите проверку.".to_string(),
+                    );
                 }
+                return;
             }
         }
     }
@@ -428,7 +468,7 @@ fn run_check_core(state: &Arc<Mutex<UpdateSnapshot>>, hwnd_raw: isize, is_manual
         g.status_text = format!("Доступна v{}", clean_tag);
         g.error_text.clear();
     }
-    notify_ui(hwnd_raw, WM_APP_UPDATER_CHANGED);
+    notify_ui(hwnd_raw, shutdown, WM_APP_UPDATER_CHANGED);
 }
 
 fn set_error(state: &Arc<Mutex<UpdateSnapshot>>, message: String) {
@@ -466,6 +506,7 @@ fn pick_installer_asset(assets: &[GithubAssetDto]) -> Option<(String, String)> {
 fn download_and_install_core(
     state: &Arc<Mutex<UpdateSnapshot>>,
     hwnd_raw: isize,
+    shutdown: &AtomicBool,
     url: &str,
     expected_sha256: &str,
     version_label: &str,
@@ -474,8 +515,12 @@ fn download_and_install_core(
     fs::create_dir_all(&upd_dir)
         .map_err(|e| format!("Не удалось создать папку обновлений: {}", e))?;
 
-    let final_file = upd_dir.join("WT-Pulse-Setup.exe");
-    let part_file = upd_dir.join("WT-Pulse-Setup.exe.part");
+    let safe_ver: String = version_label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    let final_file = upd_dir.join(format!("WT-Pulse-Setup-v{}.exe", safe_ver));
+    let part_file = upd_dir.join(format!("WT-Pulse-Setup-v{}.exe.part", safe_ver));
     let _ = fs::remove_file(&part_file);
 
     let mut file = File::create(&part_file)
@@ -510,7 +555,7 @@ fn download_and_install_core(
                         (prog * 100.0).round() as u32
                     );
                 }
-                notify_ui(hwnd_raw, WM_APP_UPDATER_CHANGED);
+                notify_ui(hwnd_raw, shutdown, WM_APP_UPDATER_CHANGED);
             }
             Ok(())
         },
@@ -560,18 +605,15 @@ fn download_and_install_core(
         g.status_text = format!("Установка v{} и перезапуск...", version_label);
         g.error_text.clear();
     }
-    notify_ui(hwnd_raw, WM_APP_UPDATER_CHANGED);
+    notify_ui(hwnd_raw, shutdown, WM_APP_UPDATER_CHANGED);
 
-    // Launch 1-click NSIS installer WITHOUT `/S`:
-    // - Zero UAC (`RequestExecutionLevel user`), no wizard pages (`AutoCloseWindow true`)
-    // - Closes running `wt-pulse.exe`, preserves `%APPDATA%\WTPulse\*` (`config.json`, `session.json`, `data\`, `sounds\`)
-    // - Automatically launches the updated `wt-pulse.exe` upon completion!
+    // Spawn 1-click NSIS installer and IMMEDIATELY post WM_APP_UPDATER_RESTART so WT Pulse
+    // cleanly removes its tray icon and exits before NSIS replaces the executable.
     Command::new(&final_file)
         .spawn()
         .map_err(|e| format!("Не удалось запустить установщик: {}", e))?;
 
-    thread::sleep(Duration::from_millis(250));
-    notify_ui(hwnd_raw, WM_APP_UPDATER_RESTART);
+    notify_ui(hwnd_raw, shutdown, WM_APP_UPDATER_RESTART);
     Ok(())
 }
 
@@ -628,14 +670,21 @@ pub fn extract_sha256_for_file(sums_text: &str, file_name: &str) -> Option<Strin
         if line.len() < 66 {
             continue;
         }
-        if !line.to_ascii_lowercase().contains(&target_lc) {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let raw_name = parts.next()?;
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        let first = line
-            .split(|c: char| c.is_whitespace() || c == '*')
-            .find(|tok| !tok.is_empty())?;
-        if first.len() == 64 && first.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(first.to_ascii_lowercase());
+        // Match the EXACT filename token (strip leading `*` and any path prefix)
+        let clean_name = raw_name
+            .trim_start_matches('*')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw_name)
+            .to_ascii_lowercase();
+        if clean_name == target_lc {
+            return Some(hash.to_ascii_lowercase());
         }
     }
     None
@@ -857,8 +906,8 @@ fn open_winhttp_request(
         }
         let h_request = WinHttpHandle(h_request_raw);
 
-        // Always follow HTTPS redirects (github.com -> release-assets.githubusercontent.com)
-        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        // Follow HTTPS redirects while strictly blocking HTTPS → HTTP downgrade!
+        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let policy_bytes = redirect_policy.to_ne_bytes();
         let _ = WinHttpSetOption(
             Some(h_request.0),
@@ -1015,6 +1064,15 @@ where
             }
             downloaded += bytes_read as u64;
             on_chunk(&buf[..bytes_read as usize], downloaded, content_len)?;
+        }
+    }
+
+    if let Some(expected_len) = content_len {
+        if downloaded != expected_len {
+            return Err(format!(
+                "Загрузка оборвалась ({} из {} байт). Повторите попытку.",
+                downloaded, expected_len
+            ));
         }
     }
 

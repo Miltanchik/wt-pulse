@@ -6,7 +6,7 @@ SetCompressor /SOLID lzma
 !define APP_NAME "WT Pulse"
 !define APP_EXE "wt-pulse.exe"
 !ifndef APP_VERSION
-    !define APP_VERSION "1.3.0"
+    !define APP_VERSION "1.4.0"
 !endif
 !define APP_PUBLISHER "WT Pulse Companion"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WTPulse"
@@ -40,6 +40,7 @@ Section "Install"
     File "..\data\cas_nuke_db.json"
     File "..\data\locale_patterns.json"
     File "..\data\scoring_rules.json"
+    File "..\data\loadout_presets.json"
 
     ; Seed user-editable databases in %APPDATA%\WTPulse\data without overwriting existing edits
     CreateDirectory "$APPDATA\WTPulse\data"
@@ -49,6 +50,7 @@ Section "Install"
     File "..\data\cas_nuke_db.json"
     File "..\data\locale_patterns.json"
     File "..\data\scoring_rules.json"
+    File "..\data\loadout_presets.json"
     SetOverwrite on
 
     SetOutPath "$APPDATA\WTPulse\sounds"

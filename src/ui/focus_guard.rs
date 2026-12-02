@@ -124,6 +124,7 @@ impl ForegroundProcessChecker {
                     let title = String::from_utf16_lossy(&title_buf[..t_len]).to_ascii_lowercase();
                     if title.starts_with("war thunder") || title.contains("тундра") {
                         self.cached_hwnd = fg_raw;
+                        self.cached_pid = 0; // Never leave a stale non-WT PID paired with `cached_is_wt = true`!
                         self.cached_is_wt = true;
                         return true;
                     }

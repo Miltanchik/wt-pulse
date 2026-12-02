@@ -96,9 +96,16 @@ impl PersistedSession {
 
     pub fn load_from_path(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
-                parsed.schema_version = SESSION_SCHEMA_VERSION;
-                return parsed;
+            match serde_json::from_str::<Self>(&raw) {
+                Ok(mut parsed) => {
+                    parsed.schema_version = SESSION_SCHEMA_VERSION;
+                    return parsed;
+                }
+                Err(_) if !raw.trim().is_empty() => {
+                    // Preserve corrupt session file for inspection before resetting to defaults
+                    let _ = fs::copy(path, path.with_extension("json.corrupt.bak"));
+                }
+                Err(_) => {}
             }
         }
         Self::default()
@@ -145,6 +152,9 @@ pub struct StatsTracker {
     pub session: SessionAggregateStats,
     /// Enemies critically hit / set afire by player -> timestamp (for fallback Assist attribution)
     damaged_targets: HashMap<String, Instant>,
+    /// Recently credited assists `(victim_canonical_key -> timestamp)` to prevent double-counting
+    /// when both `Kill` fallback and `DirectAssist` arrive for the same victim.
+    recently_assisted: HashMap<String, Instant>,
     /// Recent local player death `(timestamp, normalized_vehicle)` to deduplicate `SelfDeath` + `Kill`
     last_self_death: Option<(Instant, String)>,
     active_match_id: Option<String>,
@@ -154,6 +164,7 @@ pub struct StatsTracker {
     last_synced_dmg_id: u32,
     match_counted_in_session: bool,
     outcome_recorded_in_session: bool,
+    session_dirty: bool,
     storage_path: Option<PathBuf>,
 }
 
@@ -173,6 +184,7 @@ impl StatsTracker {
             current: MatchPersonalStats::default(),
             session: persisted.stats,
             damaged_targets: HashMap::with_capacity(16),
+            recently_assisted: HashMap::with_capacity(16),
             last_self_death: None,
             active_match_id: None,
             active_match_fingerprint: persisted.active_match_fingerprint,
@@ -181,6 +193,7 @@ impl StatsTracker {
             last_synced_dmg_id: persisted.last_synced_dmg_id,
             match_counted_in_session: false,
             outcome_recorded_in_session: false,
+            session_dirty: false,
             storage_path,
         }
     }
@@ -190,8 +203,18 @@ impl StatsTracker {
     }
 
     pub fn update_synced_cursors(&mut self, evt_id: u32, dmg_id: u32) {
-        self.last_synced_evt_id = evt_id;
-        self.last_synced_dmg_id = dmg_id;
+        if self.last_synced_evt_id != evt_id || self.last_synced_dmg_id != dmg_id {
+            self.last_synced_evt_id = evt_id;
+            self.last_synced_dmg_id = dmg_id;
+            self.session_dirty = true;
+        }
+    }
+
+    pub fn persist_if_dirty(&mut self) {
+        if self.session_dirty {
+            self.persist_now();
+            self.session_dirty = false;
+        }
     }
 
     pub fn persist_now(&self) {
@@ -236,6 +259,7 @@ impl StatsTracker {
 
         self.current = MatchPersonalStats::default();
         self.damaged_targets.clear();
+        self.recently_assisted.clear();
         self.last_self_death = None;
         self.active_match_id = Some(match_id);
         self.outcome_recorded_in_session = false;
@@ -253,6 +277,7 @@ impl StatsTracker {
             self.last_synced_dmg_id = 0;
         }
 
+        self.session_dirty = false;
         self.persist_now();
         resumed_cursors
     }
@@ -262,6 +287,7 @@ impl StatsTracker {
     pub fn end_current_match(&mut self) {
         self.current = MatchPersonalStats::default();
         self.damaged_targets.clear();
+        self.recently_assisted.clear();
         self.last_self_death = None;
         self.active_match_id = None;
         self.active_match_fingerprint = None;
@@ -270,6 +296,7 @@ impl StatsTracker {
         self.last_synced_dmg_id = 0;
         self.match_counted_in_session = false;
         self.outcome_recorded_in_session = false;
+        self.session_dirty = false;
         self.persist_now();
     }
 
@@ -286,6 +313,7 @@ impl StatsTracker {
                 self.session.matches_lost = self.session.matches_lost.saturating_add(1)
             }
         }
+        self.session_dirty = false;
         self.persist_now();
     }
 
@@ -295,9 +323,15 @@ impl StatsTracker {
         self.session = SessionAggregateStats::default();
         if currently_in_match {
             self.session.matches_played = 1;
+        } else {
+            self.active_match_fingerprint = None;
+            self.active_match_started_unix = 0;
+            self.last_synced_evt_id = 0;
+            self.last_synced_dmg_id = 0;
         }
         self.match_counted_in_session = currently_in_match;
         self.outcome_recorded_in_session = false;
+        self.session_dirty = false;
         self.persist_now();
     }
 
@@ -337,12 +371,23 @@ impl StatsTracker {
     }
 
     /// Ingests a combat event for the player regardless of vehicle class (tank, plane, heli, SPAA, naval).
-    /// Updates both current-match K/D/A and Session Stats synchronously and persists changes to disk.
+    /// Zero time-based throttling on kills: every distinct kill event increments BOTH match & session kills by +1!
+    #[allow(dead_code)]
     pub fn ingest_event(
         &mut self,
         event: &CombatEvent,
         db: &TacticalDatabase,
         now: Instant,
+    ) -> bool {
+        self.ingest_event_with_team(event, db, now, false)
+    }
+
+    pub fn ingest_event_with_team(
+        &mut self,
+        event: &CombatEvent,
+        db: &TacticalDatabase,
+        now: Instant,
+        victim_is_confirmed_ally: bool,
     ) -> bool {
         if self.my_canonical_nick.is_empty() {
             return false;
@@ -352,28 +397,44 @@ impl StatsTracker {
         let assist_window = Duration::from_secs(rules.assist_window_secs.clamp(30, 90));
         self.damaged_targets
             .retain(|_, ts| now.duration_since(*ts) <= assist_window);
+        self.recently_assisted
+            .retain(|_, ts| now.duration_since(*ts) <= Duration::from_secs(10));
 
         let before_current = self.current;
         let before_session = self.session;
 
         match event {
             CombatEvent::Kill {
-                attacker, victim, ..
+                attacker,
+                victim,
+                victim_domain_hint,
+                ..
             } => {
                 if self.is_me(&attacker.canonical_key) && !self.is_me(&victim.canonical_key) {
-                    self.current.kills = self.current.kills.saturating_add(1);
-                    self.session.total_kills = self.session.total_kills.saturating_add(1);
-                    self.damaged_targets.remove(&victim.canonical_key);
-                    let pts = if db.classify(&victim.vehicle).is_air() {
-                        rules.air_kill_points
-                    } else {
-                        rules.kill_points
-                    };
-                    self.current.estimated_score = self.current.estimated_score.saturating_add(pts);
+                    // Do not count accidental friendly-fire teamkills as Kills
+                    if !victim_is_confirmed_ally {
+                        self.current.kills = self.current.kills.saturating_add(1);
+                        self.session.total_kills = self.session.total_kills.saturating_add(1);
+                        self.damaged_targets.remove(&victim.canonical_key);
+                        let pts = if db
+                            .classify_with_hint(&victim.vehicle, *victim_domain_hint)
+                            .is_air()
+                        {
+                            rules.air_kill_points
+                        } else {
+                            rules.kill_points
+                        };
+                        self.current.estimated_score =
+                            self.current.estimated_score.saturating_add(pts);
+                    }
                 } else if self.is_me(&victim.canonical_key) {
                     self.record_own_death(&victim.vehicle, now, rules.death_points);
-                } else if self.damaged_targets.remove(&victim.canonical_key).is_some() {
+                } else if self.damaged_targets.remove(&victim.canonical_key).is_some()
+                    && !self.recently_assisted.contains_key(&victim.canonical_key)
+                {
                     // Fallback Assist: ally finished off an enemy we crit/burned within assist window
+                    self.recently_assisted
+                        .insert(victim.canonical_key.clone(), now);
                     self.current.assists = self.current.assists.saturating_add(1);
                     self.session.total_assists = self.session.total_assists.saturating_add(1);
                     self.current.estimated_score =
@@ -383,7 +444,10 @@ impl StatsTracker {
             CombatEvent::CriticalOrFire {
                 attacker, victim, ..
             } => {
-                if self.is_me(&attacker.canonical_key) && !self.is_me(&victim.canonical_key) {
+                if self.is_me(&attacker.canonical_key)
+                    && !self.is_me(&victim.canonical_key)
+                    && !victim_is_confirmed_ally
+                {
                     let first_hit = !self.damaged_targets.contains_key(&victim.canonical_key);
                     self.damaged_targets
                         .insert(victim.canonical_key.clone(), now);
@@ -405,20 +469,31 @@ impl StatsTracker {
                     None => *involves_local_player_hint,
                 };
                 if credited_to_me {
-                    if let Some(v) = victim {
-                        self.damaged_targets.remove(&v.canonical_key);
+                    let already_counted = victim
+                        .as_ref()
+                        .map(|v| self.recently_assisted.contains_key(&v.canonical_key))
+                        .unwrap_or(false);
+                    if !already_counted {
+                        if let Some(v) = victim {
+                            self.damaged_targets.remove(&v.canonical_key);
+                            self.recently_assisted.insert(v.canonical_key.clone(), now);
+                        }
+                        self.current.assists = self.current.assists.saturating_add(1);
+                        self.session.total_assists = self.session.total_assists.saturating_add(1);
+                        self.current.estimated_score =
+                            self.current.estimated_score.saturating_add(rules.assist_points);
                     }
-                    self.current.assists = self.current.assists.saturating_add(1);
-                    self.session.total_assists = self.session.total_assists.saturating_add(1);
-                    self.current.estimated_score =
-                        self.current.estimated_score.saturating_add(rules.assist_points);
                 }
             }
             CombatEvent::SelfDeath { victim, .. } => {
                 if self.is_me(&victim.canonical_key) {
                     self.record_own_death(&victim.vehicle, now, 0);
-                } else if self.damaged_targets.remove(&victim.canonical_key).is_some() {
+                } else if self.damaged_targets.remove(&victim.canonical_key).is_some()
+                    && !self.recently_assisted.contains_key(&victim.canonical_key)
+                {
                     // Enemy crashed/bailed out within window after our critical hit
+                    self.recently_assisted
+                        .insert(victim.canonical_key.clone(), now);
                     self.current.assists = self.current.assists.saturating_add(1);
                     self.session.total_assists = self.session.total_assists.saturating_add(1);
                     self.current.estimated_score =
@@ -438,7 +513,7 @@ impl StatsTracker {
         }
 
         if self.session != before_session {
-            self.persist_now();
+            self.session_dirty = true;
         }
 
         self.current != before_current || self.session != before_session

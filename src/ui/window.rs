@@ -49,15 +49,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
     IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_SMOKE_EXIT: usize = 9001;
 const CF_UNICODETEXT_ID: u32 = 13;
 const WM_APP_PICK_AUDIO_FILE: u32 = 0x8012;
+const WM_APP_SHOW_TRAY_MENU: u32 = 0x8013;
 
 #[derive(Debug, Clone, Copy)]
 enum DragOperation {
@@ -117,7 +119,7 @@ impl AppWindowState {
         self.first_run_modal || self.unlocked
     }
 
-    /// Updates `SW_SHOWNA` / `SW_HIDE` and calls `SetWindowPos(HWND_TOPMOST)` strictly ONCE upon showing.
+    /// Updates `SW_SHOW`/`SW_SHOWNA`/`SW_HIDE` and calls `SetWindowPos(HWND_TOPMOST)` strictly ONCE upon showing.
     pub fn sync_visibility_and_interactivity(&mut self, interactivity_changed: bool) {
         let interactive = self.is_interactive_mode();
         let target_shown = self.should_be_shown();
@@ -147,13 +149,10 @@ impl AppWindowState {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
-                if interactive {
-                    let _ = SetForegroundWindow(self.hwnd);
-                }
             }
 
             if target_shown && !self.window_currently_shown {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                let _ = ShowWindow(self.hwnd, if interactive { SW_SHOW } else { SW_SHOWNA });
                 // Assert HWND_TOPMOST strictly ONCE when transitioning from hidden -> shown!
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -170,6 +169,11 @@ impl AppWindowState {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 self.window_currently_shown = false;
                 self.hit_map.clear();
+            }
+
+            // Always focus AFTER ShowWindow so First-Run Modal & Settings immediately accept keyboard input!
+            if interactivity_changed && interactive && self.window_currently_shown {
+                let _ = SetForegroundWindow(self.hwnd);
             }
         }
     }
@@ -200,7 +204,17 @@ impl AppWindowState {
             status_toast: self.status_toast.as_deref(),
         };
         render_overlay_scene(&mut self.renderer, &params, &mut self.hit_map);
-        let _ = self.renderer.end_frame();
+        if self.renderer.end_frame().is_err() {
+            // Direct2D / DXGI device-lost recovery (e.g. GPU driver reset or fullscreen exclusive switch)
+            let w = self.renderer.width;
+            let h = self.renderer.height;
+            if let Ok(recreated) = D2DRenderer::new(self.hwnd, w, h, self.cfg.ui_scale) {
+                self.renderer = recreated;
+                self.renderer.begin_frame();
+                render_overlay_scene(&mut self.renderer, &params, &mut self.hit_map);
+                let _ = self.renderer.end_frame();
+            }
+        }
     }
 
     /// Sends config to background worker thread to persist asynchronously (zero UI-thread disk I/O!).
@@ -281,7 +295,10 @@ pub fn create_and_run_overlay(
         let first_run_modal = initial_cfg.player_nickname.trim().is_empty() && !smoke_test_mode;
         let start_interactive = first_run_modal;
 
-        let mut ex_flags = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        // DirectComposition renders purely to a DXGI swap chain — use WS_EX_NOREDIRECTIONBITMAP
+        // instead of WS_EX_LAYERED to avoid allocating an unused full-screen GDI bitmap (~33 MB at 4K)!
+        let mut ex_flags =
+            WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
         if !start_interactive {
             ex_flags |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
         }
@@ -387,8 +404,30 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // Handle modal Windows Open File dialog BEFORE creating `&mut AppWindowState`
-    // so nested modal window messages can never alias a live `&mut` reference!
+    // Handle modal dialogs, context menus, and WM_CLOSE BEFORE creating `&mut AppWindowState`
+    // so nested Win32 modal loops / synchronous WM_DESTROY can NEVER alias a live `&mut` reference!
+    if msg == WM_CLOSE {
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    }
+
+    // Resize overlay on display resolution change BEFORE borrowing `&mut AppWindowState`
+    // so the synchronous `WM_SIZE` emitted by `SetWindowPos` can never alias `&mut`.
+    if msg == WM_DISPLAYCHANGE {
+        let new_w = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let new_h = GetSystemMetrics(SM_CYSCREEN).max(480);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            new_w,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        return LRESULT(0);
+    }
+
     if msg == WM_APP_PICK_AUDIO_FILE {
         if let Some(cue) = cue_from_wparam(wparam.0) {
             if let Some(chosen_path) = pick_audio_file_dialog(hwnd) {
@@ -402,6 +441,57 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let _ = SetForegroundWindow(hwnd);
                     st.render_now();
                 }
+            }
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_APP_SHOW_TRAY_MENU {
+        let (is_unlocked, is_visible) = {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AppWindowState;
+            if ptr.is_null() {
+                return LRESULT(0);
+            }
+            ((*ptr).unlocked, (*ptr).user_visible)
+        };
+        // TrackPopupMenu runs a nested modal loop with ZERO active `&mut AppWindowState` borrow!
+        let cmd = show_tray_context_menu(hwnd, is_unlocked, is_visible);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppWindowState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            match cmd {
+                MENU_TOGGLE_LOCK => {
+                    let was_shown = st.window_currently_shown;
+                    st.user_visible = true;
+                    st.first_run_modal = false;
+                    st.unlocked = !st.unlocked;
+                    st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
+                    st.sync_visibility_and_interactivity(true);
+                    if st.window_currently_shown && was_shown {
+                        st.render_now();
+                    }
+                }
+                MENU_TOGGLE_VISIBLE => {
+                    st.user_visible = !st.user_visible;
+                    if !st.user_visible {
+                        st.unlocked = false;
+                    }
+                    st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
+                    st.sync_visibility_and_interactivity(true);
+                }
+                MENU_OPEN_DATA_DIR => {
+                    open_data_folder_in_explorer();
+                }
+                MENU_RESET_MATCH_TACTICS => {
+                    let _ = st.worker_tx.send(WorkerCommand::ResetMatchTactics);
+                }
+                MENU_RESET_SESSION => {
+                    let _ = st.worker_tx.send(WorkerCommand::ResetSession);
+                }
+                MENU_EXIT => {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                _ => {}
             }
         }
         return LRESULT(0);
@@ -451,11 +541,11 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
 
         WM_APP_UPDATER_RESTART => {
-            // Cleanly persist config & session before exiting so the installer can relaunch the updated app.
+            // Cleanly persist config & session before posting WM_CLOSE (no aliased `&mut st` across DestroyWindow).
             if st.config_dirty {
                 st.save_config_async();
             }
-            let _ = DestroyWindow(hwnd);
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             return LRESULT(0);
         }
 
@@ -465,21 +555,27 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
 
-        WM_SIZE | WM_DISPLAYCHANGE => {
-            let new_w = GetSystemMetrics(SM_CXSCREEN).max(640) as u32;
-            let new_h = GetSystemMetrics(SM_CYSCREEN).max(480) as u32;
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                new_w as i32,
-                new_h as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let _ = st.renderer.resize(new_w, new_h);
-            if st.window_currently_shown {
-                st.render_now();
+        WM_SIZE => {
+            let new_w = (lparam.0 & 0xFFFF) as u32;
+            let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if new_w >= 64 && new_h >= 64 {
+                let _ = st.renderer.resize(new_w, new_h);
+                if st.window_currently_shown {
+                    st.render_now();
+                }
+            }
+            return LRESULT(0);
+        }
+
+        WM_CAPTURECHANGED => {
+            if !matches!(st.drag_op, DragOperation::None) {
+                st.drag_op = DragOperation::None;
+                if st.config_dirty {
+                    st.save_config_async();
+                }
+                if st.window_currently_shown {
+                    st.render_now();
+                }
             }
             return LRESULT(0);
         }
@@ -491,18 +587,18 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let was_interactive = st.is_interactive_mode();
                 if !st.user_visible {
                     st.unlocked = false;
-                    st.first_run_modal = false;
                 }
                 st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
                 st.sync_visibility_and_interactivity(was_interactive != st.is_interactive_mode());
             } else if hk_id == HOTKEY_ID_TOGGLE_LOCK {
+                let was_shown = st.window_currently_shown;
                 st.user_visible = true;
                 st.first_run_modal = false;
                 st.unlocked = !st.unlocked;
                 st.status_toast = None;
                 st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
                 st.sync_visibility_and_interactivity(true);
-                if st.window_currently_shown {
+                if st.window_currently_shown && was_shown {
                     st.render_now();
                 }
             }
@@ -512,49 +608,17 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_TRAY_CALLBACK => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_LBUTTONDBLCLK || event == WM_LBUTTONDOWN {
+                let was_shown = st.window_currently_shown;
                 st.user_visible = true;
                 st.first_run_modal = false;
                 st.unlocked = !st.unlocked;
                 st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
                 st.sync_visibility_and_interactivity(true);
-                if st.window_currently_shown {
+                if st.window_currently_shown && was_shown {
                     st.render_now();
                 }
             } else if event == WM_RBUTTONUP {
-                let cmd = show_tray_context_menu(hwnd, st.unlocked, st.user_visible);
-                match cmd {
-                    MENU_TOGGLE_LOCK => {
-                        st.user_visible = true;
-                        st.first_run_modal = false;
-                        st.unlocked = !st.unlocked;
-                        st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
-                        st.sync_visibility_and_interactivity(true);
-                        if st.window_currently_shown {
-                            st.render_now();
-                        }
-                    }
-                    MENU_TOGGLE_VISIBLE => {
-                        st.user_visible = !st.user_visible;
-                        if !st.user_visible {
-                            st.unlocked = false;
-                        }
-                        st.wt_in_foreground = st.fg_checker.is_war_thunder_active(hwnd);
-                        st.sync_visibility_and_interactivity(true);
-                    }
-                    MENU_OPEN_DATA_DIR => {
-                        open_data_folder_in_explorer();
-                    }
-                    MENU_RESET_MATCH_TACTICS => {
-                        let _ = st.worker_tx.send(WorkerCommand::ResetMatchTactics);
-                    }
-                    MENU_RESET_SESSION => {
-                        let _ = st.worker_tx.send(WorkerCommand::ResetSession);
-                    }
-                    MENU_EXIT => {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    _ => {}
-                }
+                let _ = PostMessageW(hwnd, WM_APP_SHOW_TRAY_MENU, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
         }
@@ -753,7 +817,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.render_now();
                     }
                     InteractiveControl::ExitAppBtn => {
-                        let _ = DestroyWindow(hwnd);
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                 }
                 return LRESULT(0);
@@ -804,7 +868,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         WidgetId::TacticalHud => st.cfg.pos_tactical_hud = (nx, ny),
                         WidgetId::SettingsPanel => {
                             st.cfg.pos_settings_panel =
-                                (nx.clamp(0.01, 0.85), ny.clamp(0.01, 0.85))
+                                (nx.clamp(0.02, 0.85), ny.clamp(0.02, 0.85))
                         }
                         WidgetId::FirstRunModal => {}
                     }
@@ -968,12 +1032,13 @@ unsafe extern "system" fn overlay_wnd_proc(
 
         WM_TIMER => {
             if wparam.0 == TIMER_SMOKE_EXIT {
-                let _ = DestroyWindow(hwnd);
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
         }
 
         WM_DESTROY => {
+            st.updater.shutdown();
             st.focus_hook.uninstall();
             if st.config_dirty {
                 st.save_config_async();

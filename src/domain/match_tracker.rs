@@ -1,12 +1,16 @@
 use crate::audio::cues::SoundCueKind;
-use crate::config::vehicle_db::{normalize_vehicle_key, TacticalDatabase, ThreatCategory};
+use crate::config::vehicle_db::{
+    normalize_vehicle_key, TacticalDatabase, ThreatCategory, VehicleDomainHint,
+};
 use crate::domain::parser::{normalize_player_identity, ActorUnit, CombatEvent};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const DEAD_ENEMY_RETENTION_SECS: u64 = 15;
 const SAME_DEATH_DEDUP_SECS: u64 = 3;
-const STALE_CRIT_AFTER_DEATH_SECS: u64 = 5;
+/// Window matching dead-row retention so post-mortem bombs/ATGMs/artillery/awards
+/// cannot resurrect a dead enemy in the exact same vehicle.
+const STALE_POSTMORTEM_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TeamAlignment {
@@ -40,12 +44,20 @@ pub struct RosterCounters {
 struct BipartiteTeamGraph {
     parent: HashMap<String, (String, u8)>,
     root_alignment: HashMap<String, TeamAlignment>,
+    /// Authoritative team assignments (local player, `/gamechat` Team/Squad, Tab OCR, API enemy flag).
+    /// Authoritative anchors ALWAYS win over inferred combat edges if a friendly-fire TK occurred earlier.
+    authoritative: HashMap<String, TeamAlignment>,
+    /// Recorded opponent kill edges so we can cleanly rebuild components if an authoritative anchor
+    /// contradicts an earlier accidental friendly-fire edge.
+    combat_edges: Vec<(String, String)>,
 }
 
 impl BipartiteTeamGraph {
     fn clear(&mut self) {
         self.parent.clear();
         self.root_alignment.clear();
+        self.authoritative.clear();
+        self.combat_edges.clear();
     }
 
     fn ensure_node(&mut self, key: &str) {
@@ -74,7 +86,6 @@ impl BipartiteTeamGraph {
             return;
         }
         let (root, parity) = self.find(key);
-        // Never overwrite an already-confirmed root alignment unless anchoring the local player themselves
         let existing = self
             .root_alignment
             .get(&root)
@@ -91,20 +102,68 @@ impl BipartiteTeamGraph {
         self.root_alignment.insert(root, root_align);
     }
 
-    fn force_anchor_local_player(&mut self, key: &str) {
-        if key.is_empty() {
+    /// Authoritative anchor from local player, `/gamechat` Team/Squad, or Tab OCR.
+    /// If an earlier accidental friendly-fire edge placed `key` on the wrong team, rebuilds
+    /// the graph from authoritative anchors first so team inversions are healed immediately!
+    fn anchor_authoritative(&mut self, key: &str, alignment: TeamAlignment) {
+        if key.is_empty() || alignment == TeamAlignment::Unknown {
             return;
         }
-        let (root, parity) = self.find(key);
-        let root_align = if parity == 0 {
-            TeamAlignment::Friendly
-        } else {
-            TeamAlignment::Enemy
-        };
-        self.root_alignment.insert(root, root_align);
+        // Check current inferred/existing alignment BEFORE updating `self.authoritative`
+        // so the Union-Find component root always receives the anchor (or rebuilds on contradiction)!
+        let prev_inferred = self.alignment_of(key);
+        let prev_auth = self.authoritative.insert(key.to_string(), alignment);
+        if prev_auth == Some(alignment) && prev_inferred == alignment {
+            return;
+        }
+        if prev_inferred == TeamAlignment::Unknown {
+            self.anchor_player(key, alignment);
+        } else if prev_inferred != alignment {
+            self.rebuild_from_authoritative();
+        }
+    }
+
+    fn force_anchor_local_player(&mut self, key: &str) {
+        self.anchor_authoritative(key, TeamAlignment::Friendly);
+    }
+
+    fn rebuild_from_authoritative(&mut self) {
+        self.parent.clear();
+        self.root_alignment.clear();
+
+        let auth_snapshot: Vec<(String, TeamAlignment)> = self
+            .authoritative
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        for (k, align) in auth_snapshot {
+            self.ensure_node(&k);
+            self.root_alignment.insert(k, align);
+        }
+
+        let edges_snapshot = self.combat_edges.clone();
+        for (a, b) in edges_snapshot {
+            self.link_opponents_internal(&a, &b);
+        }
     }
 
     fn link_opponents(&mut self, a: &str, b: &str) {
+        if a.is_empty() || b.is_empty() || a == b {
+            return;
+        }
+        // Reject edge immediately if both are already authoritatively confirmed on the same team
+        if let (Some(&aa), Some(&ab)) = (self.authoritative.get(a), self.authoritative.get(b)) {
+            if aa == ab {
+                return;
+            }
+        }
+        if self.combat_edges.len() < 512 {
+            self.combat_edges.push((a.to_string(), b.to_string()));
+        }
+        self.link_opponents_internal(a, b);
+    }
+
+    fn link_opponents_internal(&mut self, a: &str, b: &str) {
         if a.is_empty() || b.is_empty() || a == b {
             return;
         }
@@ -117,7 +176,7 @@ impl BipartiteTeamGraph {
         let align_a = self.alignment_of(a);
         let align_b = self.alignment_of(b);
 
-        // Guard against rare teamkills: if both are ALREADY confirmed on the same team, ignore edge!
+        // Guard against teamkills: if both are ALREADY confirmed on the same team, ignore edge!
         if align_a != TeamAlignment::Unknown && align_a == align_b {
             return;
         }
@@ -148,6 +207,9 @@ impl BipartiteTeamGraph {
     }
 
     fn alignment_of(&mut self, key: &str) -> TeamAlignment {
+        if let Some(&auth) = self.authoritative.get(key) {
+            return auth;
+        }
         if !self.parent.contains_key(key) {
             return TeamAlignment::Unknown;
         }
@@ -311,6 +373,10 @@ impl MatchTracker {
         *count = count.saturating_add(1);
     }
 
+    pub fn is_confirmed_friendly(&mut self, canonical_key: &str) -> bool {
+        self.team_graph.alignment_of(canonical_key) == TeamAlignment::Friendly
+    }
+
     fn is_recently_dead_in_same_vehicle(&self, actor: &ActorUnit, now: Instant) -> bool {
         let Some(rec) = self.players.get(&actor.canonical_key) else {
             return false;
@@ -321,7 +387,7 @@ impl MatchTracker {
         let Some(died_at) = rec.died_at else {
             return false;
         };
-        now.duration_since(died_at) <= Duration::from_secs(STALE_CRIT_AFTER_DEATH_SECS)
+        now.duration_since(died_at) <= Duration::from_secs(STALE_POSTMORTEM_SECS)
             && normalize_vehicle_key(&rec.vehicle) == normalize_vehicle_key(&actor.vehicle)
     }
 
@@ -332,23 +398,25 @@ impl MatchTracker {
         now: Instant,
         revenge_min_secs: u64,
         revenge_max_secs: u64,
-    ) -> Option<SoundCueKind> {
+    ) -> Vec<SoundCueKind> {
         self.prune_expired_revenge(now, revenge_max_secs);
-        let mut pending_cue: Option<SoundCueKind> = None;
+        let mut pending_cues: Vec<SoundCueKind> = Vec::new();
 
         match event {
             CombatEvent::Kill {
                 attacker,
                 victim,
                 api_enemy_flag,
+                victim_domain_hint,
             } => {
-                self.update_team_relations(attacker, Some(victim), *api_enemy_flag);
+                self.update_team_relations(attacker, Some(victim), *api_enemy_flag, true);
 
                 let is_self_kill = attacker.canonical_key == victim.canonical_key;
 
                 if !self.my_canonical_nick.is_empty()
                     && attacker.canonical_key == self.my_canonical_nick
                     && victim.canonical_key != self.my_canonical_nick
+                    && !self.is_confirmed_friendly(&victim.canonical_key)
                 {
                     self.revenge_watchlist.insert(
                         victim.canonical_key.clone(),
@@ -359,29 +427,31 @@ impl MatchTracker {
                     );
                 }
 
-                if !is_self_kill {
+                if !is_self_kill && !self.is_recently_dead_in_same_vehicle(attacker, now) {
                     // Attacker is confirmed alive -> clear any stale Tab/disconnect elimination
                     self.clear_elimination_on_live_activity(&attacker.canonical_key);
-                    if let Some(cue) = self.upsert_actor(
+                    self.upsert_actor(
                         attacker,
                         true,
+                        None,
                         db,
                         now,
                         revenge_min_secs,
                         revenge_max_secs,
-                    ) {
-                        pending_cue = pick_higher_cue(pending_cue, cue);
-                    }
+                        &mut pending_cues,
+                    );
                 }
 
                 self.record_player_death(victim, now);
-                let _ = self.upsert_actor(
+                self.upsert_actor(
                     victim,
                     false,
+                    *victim_domain_hint,
                     db,
                     now,
                     revenge_min_secs,
                     revenge_max_secs,
+                    &mut pending_cues,
                 );
             }
             CombatEvent::CriticalOrFire {
@@ -389,58 +459,63 @@ impl MatchTracker {
                 victim,
                 api_enemy_flag,
             } => {
-                self.update_team_relations(attacker, Some(victim), *api_enemy_flag);
-                self.clear_elimination_on_live_activity(&attacker.canonical_key);
+                // Do NOT weld permanent opponent edges on accidental crits if either player is unanchored
+                self.update_team_relations(attacker, Some(victim), *api_enemy_flag, false);
 
-                if let Some(cue) = self.upsert_actor(
-                    attacker,
-                    true,
-                    db,
-                    now,
-                    revenge_min_secs,
-                    revenge_max_secs,
-                ) {
-                    pending_cue = pick_higher_cue(pending_cue, cue);
-                }
-
-                // Do NOT resurrect a victim who already died in this exact vehicle within the last 5s
-                // (happens when crit/fire and kill arrive out-of-order across `events` / `damage`).
-                if !self.is_recently_dead_in_same_vehicle(victim, now) {
-                    if let Some(cue) = self.upsert_actor(
-                        victim,
+                if !self.is_recently_dead_in_same_vehicle(attacker, now) {
+                    self.clear_elimination_on_live_activity(&attacker.canonical_key);
+                    self.upsert_actor(
+                        attacker,
                         true,
+                        None,
                         db,
                         now,
                         revenge_min_secs,
                         revenge_max_secs,
-                    ) {
-                        pending_cue = pick_higher_cue(pending_cue, cue);
-                    }
+                        &mut pending_cues,
+                    );
+                }
+
+                // Do NOT resurrect a victim who already died in this exact vehicle recently
+                if !self.is_recently_dead_in_same_vehicle(victim, now) {
+                    self.upsert_actor(
+                        victim,
+                        true,
+                        None,
+                        db,
+                        now,
+                        revenge_min_secs,
+                        revenge_max_secs,
+                        &mut pending_cues,
+                    );
                 }
             }
             CombatEvent::DirectAssist {
                 assistant, victim, ..
             } => {
                 if let (Some(a), Some(v)) = (assistant, victim) {
-                    self.update_team_relations(a, Some(v), false);
+                    self.update_team_relations(a, Some(v), false, false);
                 }
             }
             CombatEvent::SelfDeath {
                 victim,
                 api_enemy_flag,
+                victim_domain_hint,
             } => {
                 if *api_enemy_flag {
                     self.team_graph
-                        .anchor_player(&victim.canonical_key, TeamAlignment::Enemy);
+                        .anchor_authoritative(&victim.canonical_key, TeamAlignment::Enemy);
                 }
                 self.record_player_death(victim, now);
-                let _ = self.upsert_actor(
+                self.upsert_actor(
                     victim,
                     false,
+                    *victim_domain_hint,
                     db,
                     now,
                     revenge_min_secs,
                     revenge_max_secs,
+                    &mut pending_cues,
                 );
             }
             CombatEvent::ZoneCapture {
@@ -449,18 +524,20 @@ impl MatchTracker {
             } => {
                 if *api_enemy_flag {
                     self.team_graph
-                        .anchor_player(&actor.canonical_key, TeamAlignment::Enemy);
+                        .anchor_authoritative(&actor.canonical_key, TeamAlignment::Enemy);
                 }
-                self.clear_elimination_on_live_activity(&actor.canonical_key);
-                if let Some(cue) = self.upsert_actor(
-                    actor,
-                    true,
-                    db,
-                    now,
-                    revenge_min_secs,
-                    revenge_max_secs,
-                ) {
-                    pending_cue = pick_higher_cue(pending_cue, cue);
+                if !self.is_recently_dead_in_same_vehicle(actor, now) {
+                    self.clear_elimination_on_live_activity(&actor.canonical_key);
+                    self.upsert_actor(
+                        actor,
+                        true,
+                        None,
+                        db,
+                        now,
+                        revenge_min_secs,
+                        revenge_max_secs,
+                        &mut pending_cues,
+                    );
                 }
             }
             CombatEvent::ZoneCapture { actor: None, .. } => {}
@@ -470,20 +547,20 @@ impl MatchTracker {
             } => {
                 if *api_enemy_flag {
                     self.team_graph
-                        .anchor_player(&actor.canonical_key, TeamAlignment::Enemy);
+                        .anchor_authoritative(&actor.canonical_key, TeamAlignment::Enemy);
                 }
-                self.clear_elimination_on_live_activity(&actor.canonical_key);
                 if !self.is_recently_dead_in_same_vehicle(actor, now) {
-                    if let Some(cue) = self.upsert_actor(
+                    self.clear_elimination_on_live_activity(&actor.canonical_key);
+                    self.upsert_actor(
                         actor,
                         true,
+                        None,
                         db,
                         now,
                         revenge_min_secs,
                         revenge_max_secs,
-                    ) {
-                        pending_cue = pick_higher_cue(pending_cue, cue);
-                    }
+                        &mut pending_cues,
+                    );
                 }
             }
             CombatEvent::PlayerDisconnected {
@@ -495,7 +572,7 @@ impl MatchTracker {
                 if !canonical_key.is_empty() && canonical_key != &self.my_canonical_nick {
                     if *api_enemy_flag {
                         self.team_graph
-                            .anchor_player(canonical_key, TeamAlignment::Enemy);
+                            .anchor_authoritative(canonical_key, TeamAlignment::Enemy);
                     }
                     self.disconnected_players
                         .entry(canonical_key.clone())
@@ -506,41 +583,35 @@ impl MatchTracker {
                             rec.alive = false;
                             rec.died_at = Some(now);
                             rec.is_revenge_threat = false;
+                            rec.alerted_for_vehicle = None;
                         }
                     }
                 }
             }
         }
 
-        if let Some(cue) = self.refresh_all_alignments() {
-            pending_cue = pick_higher_cue(pending_cue, cue);
-        }
-        pending_cue
+        self.refresh_all_alignments_into(&mut pending_cues);
+        pending_cues
     }
 
-    /// Anchors team IFF from `/gamechat` team/squad messages & radio commands (`Cover me!`,
-    /// `Attack the D point!`, etc.) from the very first seconds of battle — BEFORE the local
-    /// player ever gets a kill or dies!
-    ///
-    /// - `mode` in `{Team, Squad, Команда, Отряд}` with `!api_enemy_flag` -> guaranteed `Friendly`.
-    /// - `api_enemy_flag == true` -> guaranteed `Enemy`.
-    /// - `mode == "All"` with `!api_enemy_flag` is intentionally ignored (could be either team).
+    /// Anchors team IFF authoritatively from `/gamechat` team/squad messages & radio commands.
     pub fn ingest_gamechat_sender(
         &mut self,
         sender: &str,
         mode: &str,
         api_enemy_flag: bool,
-    ) -> Option<SoundCueKind> {
+    ) -> Vec<SoundCueKind> {
         let key = normalize_player_identity(sender);
         if key.is_empty() {
-            return None;
+            return Vec::new();
         }
         if !self.my_canonical_nick.is_empty() && key == self.my_canonical_nick {
-            return None;
+            return Vec::new();
         }
 
         if api_enemy_flag {
-            self.team_graph.anchor_player(&key, TeamAlignment::Enemy);
+            self.team_graph
+                .anchor_authoritative(&key, TeamAlignment::Enemy);
         } else {
             let mode_lc = mode.trim().to_lowercase();
             let is_team_only_channel = mode_lc == "team"
@@ -548,13 +619,16 @@ impl MatchTracker {
                 || mode_lc.contains("команд")
                 || mode_lc.contains("отряд");
             if is_team_only_channel {
-                self.team_graph.anchor_player(&key, TeamAlignment::Friendly);
+                self.team_graph
+                    .anchor_authoritative(&key, TeamAlignment::Friendly);
             } else {
-                return None;
+                return Vec::new();
             }
         }
 
-        self.refresh_all_alignments()
+        let mut cues = Vec::new();
+        self.refresh_all_alignments_into(&mut cues);
+        cues
     }
 
     fn clear_elimination_on_live_activity(&mut self, canonical_key: &str) {
@@ -581,7 +655,8 @@ impl MatchTracker {
         for raw in alive_allies {
             let key = normalize_player_identity(raw);
             if !key.is_empty() {
-                self.team_graph.anchor_player(&key, TeamAlignment::Friendly);
+                self.team_graph
+                    .anchor_authoritative(&key, TeamAlignment::Friendly);
                 self.tab_eliminated_allies.remove(&key);
             }
         }
@@ -589,7 +664,8 @@ impl MatchTracker {
         for raw in alive_enemies {
             let key = normalize_player_identity(raw);
             if !key.is_empty() && key != self.my_canonical_nick {
-                self.team_graph.anchor_player(&key, TeamAlignment::Enemy);
+                self.team_graph
+                    .anchor_authoritative(&key, TeamAlignment::Enemy);
                 self.tab_eliminated_enemies.remove(&key);
             }
         }
@@ -597,13 +673,15 @@ impl MatchTracker {
         for raw in eliminated_allies {
             let key = normalize_player_identity(raw);
             if !key.is_empty() && key != self.my_canonical_nick {
-                self.team_graph.anchor_player(&key, TeamAlignment::Friendly);
+                self.team_graph
+                    .anchor_authoritative(&key, TeamAlignment::Friendly);
                 self.tab_eliminated_allies.insert(key.clone());
                 if let Some(rec) = self.players.get_mut(&key) {
                     if rec.alive {
                         rec.alive = false;
                         rec.died_at = Some(now);
                         rec.is_revenge_threat = false;
+                        rec.alerted_for_vehicle = None;
                     }
                 }
             }
@@ -612,19 +690,22 @@ impl MatchTracker {
         for raw in eliminated_enemies {
             let key = normalize_player_identity(raw);
             if !key.is_empty() && key != self.my_canonical_nick {
-                self.team_graph.anchor_player(&key, TeamAlignment::Enemy);
+                self.team_graph
+                    .anchor_authoritative(&key, TeamAlignment::Enemy);
                 self.tab_eliminated_enemies.insert(key.clone());
                 if let Some(rec) = self.players.get_mut(&key) {
                     if rec.alive {
                         rec.alive = false;
                         rec.died_at = Some(now);
                         rec.is_revenge_threat = false;
+                        rec.alerted_for_vehicle = None;
                     }
                 }
             }
         }
 
-        let _ = self.refresh_all_alignments();
+        let mut _cues = Vec::new();
+        self.refresh_all_alignments_into(&mut _cues);
     }
 
     /// Returns `(disconnected_enemy_names, disconnected_ally_names)` for all HUD-disconnected players
@@ -716,6 +797,7 @@ impl MatchTracker {
         attacker: &ActorUnit,
         victim: Option<&ActorUnit>,
         api_enemy_flag: bool,
+        is_confirmed_kill: bool,
     ) {
         if !self.my_canonical_nick.is_empty() {
             self.team_graph
@@ -729,7 +811,6 @@ impl MatchTracker {
                 }
             } else if let Some(v) = victim {
                 if v.canonical_key == self.my_canonical_nick {
-                    // Only anchor attacker as enemy if not already confirmed friendly (protects against teamkill)
                     self.team_graph
                         .anchor_player(&attacker.canonical_key, TeamAlignment::Enemy);
                 }
@@ -738,21 +819,29 @@ impl MatchTracker {
 
         if api_enemy_flag {
             self.team_graph
-                .anchor_player(&attacker.canonical_key, TeamAlignment::Enemy);
+                .anchor_authoritative(&attacker.canonical_key, TeamAlignment::Enemy);
         }
+        // Only record opponent graph edges on actual Kills (or when directly involving the local player),
+        // preventing accidental friendly-fire crits from permanently welding two allies as opponents!
         if let Some(v) = victim {
-            self.team_graph
-                .link_opponents(&attacker.canonical_key, &v.canonical_key);
+            if is_confirmed_kill
+                || attacker.canonical_key == self.my_canonical_nick
+                || v.canonical_key == self.my_canonical_nick
+            {
+                self.team_graph
+                    .link_opponents(&attacker.canonical_key, &v.canonical_key);
+            }
         }
     }
 
-    /// Updates every tracked player's alignment from `BipartiteTeamGraph`.
-    /// When an alive high-priority vehicle (`SPAA`, `CAS`, `AtgmHeli`, `NukeCarrier`) transitions
-    /// from `Unknown -> Enemy` and has not yet triggered an alert for its current vehicle,
-    /// returns the highest-priority sound cue immediately!
-    fn refresh_all_alignments(&mut self) -> Option<SoundCueKind> {
+    fn refresh_all_alignments(&mut self) -> Vec<SoundCueKind> {
+        let mut cues = Vec::new();
+        self.refresh_all_alignments_into(&mut cues);
+        cues
+    }
+
+    fn refresh_all_alignments_into(&mut self, pending_cues: &mut Vec<SoundCueKind>) {
         let keys: Vec<String> = self.players.keys().cloned().collect();
-        let mut pending_cue: Option<SoundCueKind> = None;
         for k in keys {
             let align = self.team_graph.alignment_of(&k);
             if let Some(rec) = self.players.get_mut(&k) {
@@ -760,45 +849,60 @@ impl MatchTracker {
                     rec.alignment != TeamAlignment::Enemy && align == TeamAlignment::Enemy;
                 rec.alignment = align;
 
+                let veh_norm = normalize_vehicle_key(&rec.vehicle);
                 if became_enemy
                     && rec.alive
-                    && rec.alerted_for_vehicle.as_deref() != Some(rec.vehicle.as_str())
+                    && rec.alerted_for_vehicle.as_deref() != Some(veh_norm.as_str())
                 {
                     if rec.category == ThreatCategory::Spaa {
-                        rec.alerted_for_vehicle = Some(rec.vehicle.clone());
-                        pending_cue = pick_higher_cue(pending_cue, SoundCueKind::SpaaDetected);
+                        rec.alerted_for_vehicle = Some(veh_norm);
+                        push_unique_cue(pending_cues, SoundCueKind::SpaaDetected);
                     } else if rec.category.is_high_priority_cas_or_nuke() {
-                        rec.alerted_for_vehicle = Some(rec.vehicle.clone());
-                        pending_cue =
-                            pick_higher_cue(pending_cue, SoundCueKind::CasOrNukeDetected);
+                        rec.alerted_for_vehicle = Some(veh_norm);
+                        push_unique_cue(pending_cues, SoundCueKind::CasOrNukeDetected);
                     }
                 }
             }
         }
-        pending_cue
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_actor(
         &mut self,
         actor: &ActorUnit,
         alive: bool,
+        domain_hint: Option<VehicleDomainHint>,
         db: &TacticalDatabase,
         now: Instant,
         revenge_min_secs: u64,
         revenge_max_secs: u64,
-    ) -> Option<SoundCueKind> {
+        pending_cues: &mut Vec<SoundCueKind>,
+    ) {
         if !self.my_canonical_nick.is_empty() && actor.canonical_key == self.my_canonical_nick {
-            return None;
+            return;
         }
 
-        let category = db.classify(&actor.vehicle);
+        let veh_norm = normalize_vehicle_key(&actor.vehicle);
+        let mut category = db.classify_with_hint(&actor.vehicle, domain_hint);
+        // Preserve a previously confirmed Air classification on the exact same vehicle when a
+        // later event arrives without a verb hint (e.g. Crit or Award after `сбил`)
+        if domain_hint.is_none() && category == ThreatCategory::Ground {
+            if let Some(prev) = self.players.get(&actor.canonical_key) {
+                if normalize_vehicle_key(&prev.vehicle) == veh_norm && prev.category.is_air() {
+                    category = prev.category;
+                }
+            }
+        }
+
         let alignment = self.team_graph.alignment_of(&actor.canonical_key);
 
         let mut newly_triggered_revenge = false;
         let mut is_revenge = self
             .players
             .get(&actor.canonical_key)
-            .map(|r| r.is_revenge_threat && r.vehicle == actor.vehicle && alive)
+            .map(|r| {
+                r.is_revenge_threat && normalize_vehicle_key(&r.vehicle) == veh_norm && alive
+            })
             .unwrap_or(false);
 
         if alive && category.is_air() {
@@ -819,35 +923,41 @@ impl MatchTracker {
         }
 
         let prev_rec = self.players.get(&actor.canonical_key);
+        let prev_same_vehicle = prev_rec
+            .map(|r| normalize_vehicle_key(&r.vehicle) == veh_norm)
+            .unwrap_or(false);
         let prev_alerted = prev_rec.and_then(|r| r.alerted_for_vehicle.clone());
         let died_at = if alive {
             None
         } else {
-            // Preserve original death timestamp if already dead so 15s timer doesn't reset
+            // Preserve original death timestamp ONLY if already dead in the EXACT same vehicle!
             prev_rec
-                .and_then(|r| if !r.alive { r.died_at } else { None })
+                .and_then(|r| {
+                    if !r.alive && prev_same_vehicle {
+                        r.died_at
+                    } else {
+                        None
+                    }
+                })
                 .or(Some(now))
         };
 
         let is_confirmed_enemy = alignment == TeamAlignment::Enemy
             || (self.my_canonical_nick.is_empty() && alignment != TeamAlignment::Friendly);
 
-        let mut sound_to_fire = None;
-        let mut next_alerted_vehicle = prev_alerted.clone();
+        // Clear `alerted_for_vehicle` upon death so a Backup respawn of the same SPAA/CAS within 15s alerts!
+        let mut next_alerted_vehicle = if alive { prev_alerted.clone() } else { None };
 
         if newly_triggered_revenge {
-            sound_to_fire = Some(SoundCueKind::RevengeThreat);
-            next_alerted_vehicle = Some(actor.vehicle.clone());
-        } else if alive
-            && is_confirmed_enemy
-            && prev_alerted.as_deref() != Some(actor.vehicle.as_str())
-        {
+            push_unique_cue(pending_cues, SoundCueKind::RevengeThreat);
+        }
+        if alive && is_confirmed_enemy && prev_alerted.as_deref() != Some(veh_norm.as_str()) {
             if category == ThreatCategory::Spaa {
-                sound_to_fire = Some(SoundCueKind::SpaaDetected);
-                next_alerted_vehicle = Some(actor.vehicle.clone());
+                push_unique_cue(pending_cues, SoundCueKind::SpaaDetected);
+                next_alerted_vehicle = Some(veh_norm.clone());
             } else if category.is_high_priority_cas_or_nuke() {
-                sound_to_fire = Some(SoundCueKind::CasOrNukeDetected);
-                next_alerted_vehicle = Some(actor.vehicle.clone());
+                push_unique_cue(pending_cues, SoundCueKind::CasOrNukeDetected);
+                next_alerted_vehicle = Some(veh_norm.clone());
             }
         }
 
@@ -864,8 +974,6 @@ impl MatchTracker {
                 alerted_for_vehicle: next_alerted_vehicle,
             },
         );
-
-        sound_to_fire
     }
 
     pub fn reclassify_all(&mut self, db: &TacticalDatabase) {
@@ -917,9 +1025,17 @@ impl MatchTracker {
                 .cmp(&a.alive)
                 .then_with(|| a.is_ally.cmp(&b.is_ally))
                 .then_with(|| a.is_unconfirmed.cmp(&b.is_unconfirmed))
+                .then_with(|| {
+                    (b.category == ThreatCategory::NukeCarrier)
+                        .cmp(&(a.category == ThreatCategory::NukeCarrier))
+                })
                 .then_with(|| b.is_revenge_threat.cmp(&a.is_revenge_threat))
                 .then_with(|| a.category_rank.cmp(&b.category_rank))
-                .then_with(|| a.display_name.cmp(&b.display_name))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
         });
 
         rows
@@ -932,26 +1048,9 @@ impl std::hash::Hash for ThreatCategory {
     }
 }
 
-fn pick_higher_cue(current: Option<SoundCueKind>, candidate: SoundCueKind) -> Option<SoundCueKind> {
-    match current {
-        None => Some(candidate),
-        Some(prev) => {
-            let p_rank = match prev {
-                SoundCueKind::SpaaDetected => 1,
-                SoundCueKind::CasOrNukeDetected => 2,
-                SoundCueKind::RevengeThreat => 3,
-            };
-            let c_rank = match candidate {
-                SoundCueKind::SpaaDetected => 1,
-                SoundCueKind::CasOrNukeDetected => 2,
-                SoundCueKind::RevengeThreat => 3,
-            };
-            if c_rank >= p_rank {
-                Some(candidate)
-            } else {
-                Some(prev)
-            }
-        }
+fn push_unique_cue(cues: &mut Vec<SoundCueKind>, cue: SoundCueKind) {
+    if !cues.contains(&cue) {
+        cues.push(cue);
     }
 }
 
@@ -1132,13 +1231,13 @@ mod tests {
         .unwrap();
         // Still unanchored -> visible immediately, NO premature false-alarm sound yet
         let cue1 = tracker.ingest_event(&ev1, &db, t0, 15, 90);
-        assert_eq!(cue1, None);
+        assert!(cue1.is_empty());
         assert_eq!(tracker.build_enemy_rows(true, false).len(), 2);
 
         // 2. AllyScout (or any connected ally) sends a Team radio message in `/gamechat`!
         //    Instantly anchors AllyScout = Friendly (hidden!) and EnemySpaa = Enemy (confirmed + SPAA alert!)
         let cue2 = tracker.ingest_gamechat_sender("AllyScout", "Team", false);
-        assert_eq!(cue2, Some(SoundCueKind::SpaaDetected));
+        assert_eq!(cue2, vec![SoundCueKind::SpaaDetected]);
 
         let rows = tracker.build_enemy_rows(true, false);
         assert_eq!(rows.len(), 1);
@@ -1150,5 +1249,68 @@ mod tests {
         // Mode "All" with enemy=false must NOT falsely anchor an enemy as friendly
         let _ = tracker.ingest_gamechat_sender("EnemySpaa", "All", false);
         assert_eq!(tracker.build_enemy_rows(true, false).len(), 1);
+    }
+
+    #[test]
+    fn authoritative_gamechat_heals_accidental_teamkill_iff_inversion() {
+        let db = TacticalDatabase::load_embedded_defaults();
+        let mut tracker = MatchTracker::new("Miltunya");
+        let t0 = Instant::now();
+
+        // Rare early teamkill between two allies BEFORE either was anchored
+        let tk = parse_hud_message(
+            "AllyOne (Т-80БВМ) уничтожил AllyTwo (2С38)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&tk, &db, t0, 15, 90);
+
+        // AllyOne talks in Team chat -> initially makes AllyTwo look Enemy via the TK edge
+        let _ = tracker.ingest_gamechat_sender("AllyOne", "Team", false);
+        // AllyTwo ALSO talks in Team chat -> authoritative anchor heals inversion immediately!
+        let _ = tracker.ingest_gamechat_sender("AllyTwo", "Team", false);
+
+        assert!(tracker.is_confirmed_friendly("allyone"));
+        assert!(tracker.is_confirmed_friendly("allytwo"));
+        assert!(
+            tracker.build_enemy_rows(true, false).is_empty(),
+            "neither confirmed ally may leak into enemy roster"
+        );
+    }
+
+    #[test]
+    fn postmortem_kill_does_not_resurrect_dead_enemy_in_same_vehicle() {
+        let db = TacticalDatabase::load_embedded_defaults();
+        let mut tracker = MatchTracker::new("Miltunya");
+        let t0 = Instant::now();
+
+        // Enemy bomber dies to Miltunya
+        let kill_bomber = parse_hud_message(
+            "Miltunya (Панцирь-С1) сбил EnemyBomber (Су-25)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&kill_bomber, &db, t0, 15, 90);
+
+        // 4 seconds later, EnemyBomber's already-dropped bomb kills an ally
+        let postmortem_bomb = parse_hud_message(
+            "EnemyBomber (Су-25) уничтожил AllyTank (Т-80БВМ)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&postmortem_bomb, &db, t0 + Duration::from_secs(4), 15, 90);
+
+        let rows = tracker.build_enemy_rows(true, false);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            !rows[0].alive,
+            "post-mortem kill in same vehicle must NOT resurrect dead enemy"
+        );
+        // And 15s eviction still cleans it up cleanly!
+        assert!(tracker.evict_expired_dead(t0 + Duration::from_secs(15)));
+        assert!(tracker.build_enemy_rows(true, false).is_empty());
     }
 }

@@ -416,6 +416,7 @@ fn foreground_wt_rect() -> Option<RECT> {
         let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
         let is_wt = path.ends_with("\\aces.exe")
             || path.ends_with("\\aces-min-cpu.exe")
+            || path.ends_with("\\aces_be.exe")
             || path.ends_with("\\aces-be.exe");
         if !is_wt {
             return None;
