@@ -1,7 +1,7 @@
 use crate::audio::cues::{SoundCueKind, SoundEngine};
 use crate::config::loadout_db::LoadoutDatabase;
 use crate::config::vehicle_db::TacticalDatabase;
-use crate::config::AppConfig;
+use crate::config::{AlertRuleConfig, AppConfig};
 use crate::domain::debug_log::UnparsedHudLogger;
 use crate::domain::match_state::{ApiProbeResult, MatchStateMachine, MatchTransition};
 use crate::domain::match_tracker::MatchTracker;
@@ -32,7 +32,7 @@ pub enum WorkerCommand {
     ResetSession,
     /// Resets ONLY current-match tactical memory (spawns, Tab eliminated list, SP log), keeping permanent loadout DB & session stats
     ResetMatchTactics,
-    TestSound(SoundCueKind),
+    TestSound(SoundCueKind, AlertRuleConfig),
     Shutdown,
 }
 
@@ -992,8 +992,8 @@ fn handle_worker_cmd(
         WorkerCommand::ResetMatchTactics => {
             let _ = tactical_advisor.reset_match_memory();
         }
-        WorkerCommand::TestSound(cue) => {
-            sound_engine.trigger(cue, cfg.sound_volume.max(0.25));
+        WorkerCommand::TestSound(cue, rule) => {
+            sound_engine.trigger_rule(cue, &rule.sound_path, rule.volume, true);
         }
         WorkerCommand::Shutdown => {
             *should_exit = true;
@@ -1019,13 +1019,10 @@ fn maybe_fire_cue(engine: &mut SoundEngine, cfg: &AppConfig, cue: SoundCueKind) 
     if !cfg.sound_enabled {
         return;
     }
-    let allowed = match cue {
-        SoundCueKind::SpaaDetected => cfg.sound_spaa,
-        SoundCueKind::CasOrNukeDetected => cfg.sound_cas_nuke,
-        SoundCueKind::RevengeThreat => cfg.sound_revenge,
-    };
-    if allowed {
-        engine.trigger(cue, cfg.sound_volume);
+    let rule = cfg.alert_rule(cue);
+    if rule.enabled && rule.sound_enabled {
+        let effective_vol = (rule.volume * cfg.sound_volume).clamp(0.0, 1.0);
+        engine.trigger_rule(cue, &rule.sound_path, effective_vol, false);
     }
 }
 

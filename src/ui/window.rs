@@ -1,3 +1,4 @@
+use crate::audio::cues::{next_builtin_sound, sound_display_name, SoundCueKind};
 use crate::config::vehicle_db::TacticalDatabase;
 use crate::config::{AppConfig, HotkeyBinding};
 use crate::domain::state::OverlaySnapshot;
@@ -25,7 +26,7 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{Result, PCWSTR};
+use windows::core::{Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dwm::{
@@ -35,24 +36,28 @@ use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LMENU,
     VK_LSHIFT, VK_MENU, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    GWLP_USERDATA, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_SMOKE_EXIT: usize = 9001;
 const CF_UNICODETEXT_ID: u32 = 13;
+const WM_APP_PICK_AUDIO_FILE: u32 = 0x8012;
 
 #[derive(Debug, Clone, Copy)]
 enum DragOperation {
@@ -91,6 +96,7 @@ pub struct AppWindowState {
     pub unlocked: bool,
     pub nickname_focused: bool,
     pub hk_capture: HotkeyCaptureTarget,
+    pub expanded_alert: Option<SoundCueKind>,
     pub roster_scroll_offset: usize,
     drag_op: DragOperation,
     last_drag_render: Instant,
@@ -127,6 +133,7 @@ impl AppWindowState {
                     ex_style |= WS_EX_NOACTIVATE.0;
                     self.nickname_focused = false;
                     self.hk_capture = HotkeyCaptureTarget::None;
+                    self.expanded_alert = None;
                     self.drag_op = DragOperation::None;
                     self.roster_scroll_offset = 0;
                 }
@@ -188,6 +195,7 @@ impl AppWindowState {
             first_run_modal: self.first_run_modal,
             nickname_focused: self.nickname_focused,
             hk_capture: self.hk_capture,
+            expanded_alert: self.expanded_alert,
             roster_scroll_offset: self.roster_scroll_offset,
             status_toast: self.status_toast.as_deref(),
         };
@@ -233,6 +241,9 @@ impl AppWindowState {
             }
             InteractiveControl::VolumeSlider => {
                 self.cfg.sound_volume = t.clamp(0.0, 1.0);
+            }
+            InteractiveControl::AlertVolumeSlider(cue) => {
+                self.cfg.alert_rule_mut(cue).volume = t.clamp(0.0, 1.0);
             }
             _ => {}
         }
@@ -335,6 +346,7 @@ pub fn create_and_run_overlay(
             unlocked: false,
             nickname_focused: first_run_modal,
             hk_capture: HotkeyCaptureTarget::None,
+            expanded_alert: None,
             roster_scroll_offset: 0,
             drag_op: DragOperation::None,
             last_drag_render: Instant::now() - Duration::from_secs(1),
@@ -375,6 +387,26 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Handle modal Windows Open File dialog BEFORE creating `&mut AppWindowState`
+    // so nested modal window messages can never alias a live `&mut` reference!
+    if msg == WM_APP_PICK_AUDIO_FILE {
+        if let Some(cue) = cue_from_wparam(wparam.0) {
+            if let Some(chosen_path) = pick_audio_file_dialog(hwnd) {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppWindowState;
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let label = sound_display_name(cue, &chosen_path);
+                    st.cfg.alert_rule_mut(cue).sound_path = chosen_path;
+                    st.save_config_async();
+                    st.status_toast = Some(format!("Звук выбран: {}", label));
+                    let _ = SetForegroundWindow(hwnd);
+                    st.render_now();
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppWindowState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -572,7 +604,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     InteractiveControl::OpacitySlider
                     | InteractiveControl::ScaleSlider
-                    | InteractiveControl::VolumeSlider => {
+                    | InteractiveControl::VolumeSlider
+                    | InteractiveControl::AlertVolumeSlider(_) => {
                         let _ = SetCapture(hwnd);
                         st.drag_op = DragOperation::AdjustSlider {
                             ctrl,
@@ -625,23 +658,70 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.save_config_async();
                         st.render_now();
                     }
-                    InteractiveControl::ToggleSoundSpaa => {
-                        st.cfg.sound_spaa = !st.cfg.sound_spaa;
+                    InteractiveControl::ToggleAlertEnabled(cue) => {
+                        let now_enabled = {
+                            let rule = st.cfg.alert_rule_mut(cue);
+                            rule.enabled = !rule.enabled;
+                            rule.enabled
+                        };
+                        if !now_enabled && st.expanded_alert == Some(cue) {
+                            st.expanded_alert = None;
+                        }
                         st.save_config_async();
                         st.render_now();
                     }
-                    InteractiveControl::ToggleSoundCas => {
-                        st.cfg.sound_cas_nuke = !st.cfg.sound_cas_nuke;
+                    InteractiveControl::ToggleAlertSound(cue) => {
+                        if st.cfg.alert_rule(cue).enabled {
+                            let rule = st.cfg.alert_rule_mut(cue);
+                            rule.sound_enabled = !rule.sound_enabled;
+                            st.save_config_async();
+                            st.render_now();
+                        }
+                    }
+                    InteractiveControl::ExpandAlertSettings(cue) => {
+                        if st.cfg.alert_rule(cue).enabled {
+                            st.expanded_alert = if st.expanded_alert == Some(cue) {
+                                None
+                            } else {
+                                Some(cue)
+                            };
+                            st.render_now();
+                        }
+                    }
+                    InteractiveControl::AlertPickSoundFile(cue) => {
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_APP_PICK_AUDIO_FILE,
+                            WPARAM(cue_to_wparam(cue)),
+                            LPARAM(0),
+                        );
+                    }
+                    InteractiveControl::AlertCycleBuiltinSound(cue) => {
+                        let next = {
+                            let rule = st.cfg.alert_rule_mut(cue);
+                            let n = next_builtin_sound(cue, &rule.sound_path);
+                            rule.sound_path = n.clone();
+                            n
+                        };
+                        let lbl = sound_display_name(cue, &next);
                         st.save_config_async();
+                        st.status_toast = Some(format!("Звук: {}", lbl));
                         st.render_now();
                     }
-                    InteractiveControl::ToggleSoundRevenge => {
-                        st.cfg.sound_revenge = !st.cfg.sound_revenge;
+                    InteractiveControl::AlertResetSound(cue) => {
+                        st.cfg.alert_rule_mut(cue).sound_path.clear();
+                        st.save_config_async();
+                        st.status_toast = Some("Звук сброшен на стандартный".to_string());
+                        st.render_now();
+                    }
+                    InteractiveControl::AlertPickColor(cue, rgb) => {
+                        st.cfg.alert_rule_mut(cue).color = rgb;
                         st.save_config_async();
                         st.render_now();
                     }
                     InteractiveControl::TestSound(cue) => {
-                        let _ = st.worker_tx.send(WorkerCommand::TestSound(cue));
+                        let rule = st.cfg.alert_rule(cue).clone();
+                        let _ = st.worker_tx.send(WorkerCommand::TestSound(cue, rule));
                     }
                     InteractiveControl::RebindVisibleHotkey => {
                         let _ = SetForegroundWindow(hwnd);
@@ -934,6 +1014,56 @@ unsafe fn key_down(vk: i32) -> bool {
 fn open_data_folder_in_explorer() {
     let dir = TacticalDatabase::data_dir();
     let _ = Command::new("explorer.exe").arg(dir).spawn();
+}
+
+fn cue_to_wparam(cue: SoundCueKind) -> usize {
+    match cue {
+        SoundCueKind::SpaaDetected => 1,
+        SoundCueKind::CasOrNukeDetected => 2,
+        SoundCueKind::RevengeThreat => 3,
+    }
+}
+
+fn cue_from_wparam(raw: usize) -> Option<SoundCueKind> {
+    match raw {
+        1 => Some(SoundCueKind::SpaaDetected),
+        2 => Some(SoundCueKind::CasOrNukeDetected),
+        3 => Some(SoundCueKind::RevengeThreat),
+        _ => None,
+    }
+}
+
+unsafe fn pick_audio_file_dialog(owner: HWND) -> Option<String> {
+    let mut file_buf = vec![0u16; 4096];
+    let filter: Vec<u16> =
+        "Аудиофайлы (*.wav;*.mp3;*.ogg)\0*.wav;*.mp3;*.ogg\0WAV (*.wav)\0*.wav\0MP3 (*.mp3)\0*.mp3\0OGG (*.ogg)\0*.ogg\0Все файлы (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title: Vec<u16> = "Выберите звук оповещения WT Pulse\0"
+        .encode_utf16()
+        .collect();
+
+    let mut ofn: OPENFILENAMEW = core::mem::zeroed();
+    ofn.lStructSize = core::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = PWSTR(file_buf.as_mut_ptr());
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = PCWSTR(title.as_ptr());
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if GetOpenFileNameW(&mut ofn).as_bool() {
+        let len = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..len]);
+        if !path.trim().is_empty() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 unsafe fn read_clipboard_text() -> Option<String> {

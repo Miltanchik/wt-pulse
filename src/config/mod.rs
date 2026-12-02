@@ -1,9 +1,84 @@
 pub mod loadout_db;
 pub mod vehicle_db;
 
+use crate::audio::cues::SoundCueKind;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+
+pub const DEFAULT_SPAA_COLOR: [u8; 3] = [255, 59, 48];
+pub const DEFAULT_CAS_NUKE_COLOR: [u8; 3] = [255, 145, 0];
+pub const DEFAULT_REVENGE_COLOR: [u8; 3] = [255, 196, 0];
+
+pub const ALERT_COLOR_PALETTE: [[u8; 3]; 7] = [
+    [255, 59, 48],  // Red (SPAA default)
+    [255, 145, 0],  // Orange (CAS/Nuke default)
+    [255, 196, 0],  // Amber (Revenge default)
+    [52, 211, 105], // Emerald
+    [64, 196, 255], // Cyan
+    [180, 110, 255], // Violet
+    [255, 90, 165], // Pink
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertRuleConfig {
+    /// Master switch for this alert feature (visual highlight/badge in the overlay)
+    pub enabled: bool,
+    /// Separate sound switch for this alert (dimmed/disabled when `enabled == false`)
+    pub sound_enabled: bool,
+    /// `""` = default built-in cue for this alert; `"builtin:spaa" | "builtin:cas" | "builtin:revenge"` = built-in preset;
+    /// or full path to a custom `.wav` / `.mp3` / `.ogg` file.
+    pub sound_path: String,
+    /// Individual volume for this alert (0.0 ..= 1.0)
+    pub volume: f32,
+    /// Highlight accent RGB color `[r, g, b]` in the Enemy Roster widget
+    pub color: [u8; 3],
+}
+
+impl Default for AlertRuleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sound_enabled: true,
+            sound_path: String::new(),
+            volume: 0.70,
+            color: DEFAULT_SPAA_COLOR,
+        }
+    }
+}
+
+impl AlertRuleConfig {
+    pub fn default_spaa() -> Self {
+        Self {
+            enabled: true,
+            sound_enabled: true,
+            sound_path: String::new(),
+            volume: 0.70,
+            color: DEFAULT_SPAA_COLOR,
+        }
+    }
+
+    pub fn default_cas_nuke() -> Self {
+        Self {
+            enabled: true,
+            sound_enabled: true,
+            sound_path: String::new(),
+            volume: 0.75,
+            color: DEFAULT_CAS_NUKE_COLOR,
+        }
+    }
+
+    pub fn default_revenge() -> Self {
+        Self {
+            enabled: true,
+            sound_enabled: true,
+            sound_path: String::new(),
+            volume: 0.80,
+            color: DEFAULT_REVENGE_COLOR,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HotkeyBinding {
@@ -79,6 +154,13 @@ pub struct AppConfig {
     pub sound_revenge: bool,
     pub sound_volume: f32,
 
+    #[serde(default = "AlertRuleConfig::default_spaa")]
+    pub alert_spaa: AlertRuleConfig,
+    #[serde(default = "AlertRuleConfig::default_cas_nuke")]
+    pub alert_cas_nuke: AlertRuleConfig,
+    #[serde(default = "AlertRuleConfig::default_revenge")]
+    pub alert_revenge: AlertRuleConfig,
+
     pub revenge_min_secs: u64,
     pub revenge_max_secs: u64,
 
@@ -95,7 +177,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_schema: 2,
+            config_schema: 3,
             player_nickname: String::new(),
             opacity: 0.0, // Pure transparent frameless background by default
             ui_scale: 1.00,
@@ -113,7 +195,11 @@ impl Default for AppConfig {
             sound_spaa: true,
             sound_cas_nuke: true,
             sound_revenge: true,
-            sound_volume: 0.60,
+            sound_volume: 1.00,
+
+            alert_spaa: AlertRuleConfig::default_spaa(),
+            alert_cas_nuke: AlertRuleConfig::default_cas_nuke(),
+            alert_revenge: AlertRuleConfig::default_revenge(),
 
             revenge_min_secs: 15,
             revenge_max_secs: 90,
@@ -157,17 +243,62 @@ impl AppConfig {
         Self::app_data_dir().join("session.json")
     }
 
+    pub fn alert_rule(&self, cue: SoundCueKind) -> &AlertRuleConfig {
+        match cue {
+            SoundCueKind::SpaaDetected => &self.alert_spaa,
+            SoundCueKind::CasOrNukeDetected => &self.alert_cas_nuke,
+            SoundCueKind::RevengeThreat => &self.alert_revenge,
+        }
+    }
+
+    pub fn alert_rule_mut(&mut self, cue: SoundCueKind) -> &mut AlertRuleConfig {
+        match cue {
+            SoundCueKind::SpaaDetected => &mut self.alert_spaa,
+            SoundCueKind::CasOrNukeDetected => &mut self.alert_cas_nuke,
+            SoundCueKind::RevengeThreat => &mut self.alert_revenge,
+        }
+    }
+
+    pub fn migrate_if_needed(&mut self) -> bool {
+        let mut migrated = false;
+        // Migrate v1 opaque card default (`0.86`) to v2 pure transparent (`0.0`)
+        if self.config_schema < 2 {
+            self.config_schema = 2;
+            self.opacity = 0.0;
+            migrated = true;
+        }
+        // Migrate v2 flat sound toggles into v3 per-alert rules while preserving user preferences
+        if self.config_schema < 3 {
+            let legacy_vol = self.sound_volume.clamp(0.0, 1.0);
+            self.alert_spaa.enabled = true;
+            self.alert_spaa.sound_enabled = self.sound_spaa;
+            self.alert_spaa.volume = legacy_vol;
+
+            self.alert_cas_nuke.enabled = true;
+            self.alert_cas_nuke.sound_enabled = self.sound_cas_nuke;
+            self.alert_cas_nuke.volume = legacy_vol;
+
+            self.alert_revenge.enabled = true;
+            self.alert_revenge.sound_enabled = self.sound_revenge;
+            self.alert_revenge.volume = legacy_vol;
+
+            // Master volume now acts as global scale (100% by default so individual volumes match legacy level)
+            self.sound_volume = 1.0;
+            self.config_schema = 3;
+            migrated = true;
+        }
+        migrated
+    }
+
     pub fn load() -> Self {
         let path = Self::config_file_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
-                // Migrate v1 opaque card default (`0.86`) to v2 pure transparent (`0.0`)
-                if cfg.config_schema < 2 {
-                    cfg.config_schema = 2;
-                    cfg.opacity = 0.0;
+                let migrated = cfg.migrate_if_needed();
+                cfg.clamp_values();
+                if migrated {
                     let _ = cfg.save();
                 }
-                cfg.clamp_values();
                 return cfg;
             }
         }
@@ -192,6 +323,12 @@ impl AppConfig {
         self.opacity = self.opacity.clamp(0.0, 0.92);
         self.ui_scale = self.ui_scale.clamp(0.75, 1.60);
         self.sound_volume = self.sound_volume.clamp(0.0, 1.0);
+        self.alert_spaa.volume = self.alert_spaa.volume.clamp(0.0, 1.0);
+        self.alert_cas_nuke.volume = self.alert_cas_nuke.volume.clamp(0.0, 1.0);
+        self.alert_revenge.volume = self.alert_revenge.volume.clamp(0.0, 1.0);
+        self.sound_spaa = self.alert_spaa.enabled && self.alert_spaa.sound_enabled;
+        self.sound_cas_nuke = self.alert_cas_nuke.enabled && self.alert_cas_nuke.sound_enabled;
+        self.sound_revenge = self.alert_revenge.enabled && self.alert_revenge.sound_enabled;
         self.revenge_min_secs = self.revenge_min_secs.clamp(5, 45);
         self.revenge_max_secs = self.revenge_max_secs.clamp(30, 180);
         self.pos_kda_hud.0 = self.pos_kda_hud.0.clamp(0.0, 0.94);
@@ -204,5 +341,66 @@ impl AppConfig {
         self.pos_tactical_hud.1 = self.pos_tactical_hud.1.clamp(0.0, 0.94);
         self.pos_settings_panel.0 = self.pos_settings_panel.0.clamp(0.02, 0.85);
         self.pos_settings_panel.1 = self.pos_settings_panel.1.clamp(0.02, 0.85);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_v2_config_to_v3_alert_rules_without_losing_user_settings() {
+        let v2_json = r#"{
+            "config_schema": 2,
+            "player_nickname": "Miltunya",
+            "opacity": 0.15,
+            "ui_scale": 1.1,
+            "sound_enabled": true,
+            "sound_spaa": true,
+            "sound_cas_nuke": false,
+            "sound_revenge": true,
+            "sound_volume": 0.48
+        }"#;
+
+        let mut cfg: AppConfig = serde_json::from_str(v2_json).expect("v2 parse");
+        assert!(cfg.migrate_if_needed());
+        cfg.clamp_values();
+
+        assert_eq!(cfg.config_schema, 3);
+        assert_eq!(cfg.player_nickname, "Miltunya");
+        assert!((cfg.opacity - 0.15).abs() < 1e-5);
+        assert!(cfg.alert_spaa.enabled);
+        assert!(cfg.alert_spaa.sound_enabled);
+        assert!((cfg.alert_spaa.volume - 0.48).abs() < 1e-5);
+        assert_eq!(cfg.alert_spaa.color, DEFAULT_SPAA_COLOR);
+
+        assert!(cfg.alert_cas_nuke.enabled);
+        assert!(!cfg.alert_cas_nuke.sound_enabled);
+        assert!((cfg.alert_cas_nuke.volume - 0.48).abs() < 1e-5);
+        assert_eq!(cfg.alert_cas_nuke.color, DEFAULT_CAS_NUKE_COLOR);
+
+        assert!(cfg.alert_revenge.enabled);
+        assert!(cfg.alert_revenge.sound_enabled);
+        assert_eq!(cfg.alert_revenge.color, DEFAULT_REVENGE_COLOR);
+        assert!((cfg.sound_volume - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn round_trips_v3_per_alert_settings() {
+        let mut cfg = AppConfig::default();
+        cfg.alert_spaa.enabled = true;
+        cfg.alert_spaa.sound_enabled = false;
+        cfg.alert_spaa.sound_path = r"C:\Audio\custom_alarm.mp3".to_string();
+        cfg.alert_spaa.volume = 0.85;
+        cfg.alert_spaa.color = [64, 196, 255];
+
+        let json = serde_json::to_string_pretty(&cfg).expect("serialize");
+        let mut loaded: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(!loaded.migrate_if_needed());
+        loaded.clamp_values();
+
+        assert_eq!(loaded.alert_spaa, cfg.alert_spaa);
+        assert_eq!(loaded.alert_cas_nuke, cfg.alert_cas_nuke);
+        assert_eq!(loaded.alert_revenge, cfg.alert_revenge);
     }
 }

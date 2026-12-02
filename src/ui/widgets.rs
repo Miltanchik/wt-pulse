@@ -1,10 +1,10 @@
-use crate::audio::cues::SoundCueKind;
+use crate::audio::cues::{sound_display_name, SoundCueKind};
 use crate::config::vehicle_db::ThreatCategory;
-use crate::config::AppConfig;
+use crate::config::{AlertRuleConfig, AppConfig, ALERT_COLOR_PALETTE};
 use crate::domain::state::{ConnectionState, OverlaySnapshot};
 use crate::ui::d2d_context::{rgba, D2DRenderer};
 use crate::updater::{UpdateCheckState, UpdateSnapshot};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetId {
@@ -35,9 +35,14 @@ pub enum InteractiveControl {
     ToggleScreenOcr,
     ToggleAutoHideHangar,
     ToggleSoundMaster,
-    ToggleSoundSpaa,
-    ToggleSoundCas,
-    ToggleSoundRevenge,
+    ToggleAlertEnabled(SoundCueKind),
+    ToggleAlertSound(SoundCueKind),
+    ExpandAlertSettings(SoundCueKind),
+    AlertVolumeSlider(SoundCueKind),
+    AlertPickSoundFile(SoundCueKind),
+    AlertCycleBuiltinSound(SoundCueKind),
+    AlertResetSound(SoundCueKind),
+    AlertPickColor(SoundCueKind, [u8; 3]),
     TestSound(SoundCueKind),
     RebindVisibleHotkey,
     RebindLockHotkey,
@@ -107,6 +112,7 @@ pub struct UiRenderParams<'a> {
     pub first_run_modal: bool,
     pub nickname_focused: bool,
     pub hk_capture: HotkeyCaptureTarget,
+    pub expanded_alert: Option<SoundCueKind>,
     pub roster_scroll_offset: usize,
     pub status_toast: Option<&'a str>,
 }
@@ -599,6 +605,10 @@ fn draw_enemy_roster_widget(
             base_fade
         };
 
+        let spaa_hl = p.cfg.alert_spaa.enabled;
+        let cas_hl = p.cfg.alert_cas_nuke.enabled;
+        let rev_hl = p.cfg.alert_revenge.enabled;
+
         let (accent_col, pill_bg, pill_border, pill_fg, veh_col, class_label) = if !row.alive {
             (
                 rgba(130, 138, 152, 0.40 * row_fade),
@@ -619,38 +629,73 @@ fn draw_enemy_roster_widget(
             )
         } else {
             match row.category {
-                ThreatCategory::Spaa => (
-                    rgba(255, 59, 48, 1.0 * row_fade),
-                    rgba(255, 59, 48, 0.24 * row_fade),
-                    rgba(255, 82, 72, 0.78 * row_fade),
-                    rgba(255, 125, 116, 1.0 * row_fade),
-                    rgba(255, 96, 86, 1.0 * row_fade),
-                    if row.is_unconfirmed { "ЗСУ?" } else { "ЗСУ" },
-                ),
-                ThreatCategory::NukeCarrier => (
-                    rgba(255, 168, 20, 1.0 * row_fade),
-                    rgba(255, 159, 10, 0.28 * row_fade),
-                    rgba(255, 198, 48, 0.88 * row_fade),
-                    rgba(255, 220, 92, 1.0 * row_fade),
-                    rgba(255, 192, 54, 1.0 * row_fade),
-                    "☢ ЯДР",
-                ),
-                ThreatCategory::DangerousCas => (
-                    rgba(255, 145, 0, 1.0 * row_fade),
-                    rgba(255, 145, 0, 0.22 * row_fade),
-                    rgba(255, 168, 42, 0.76 * row_fade),
-                    rgba(255, 196, 98, 1.0 * row_fade),
-                    rgba(255, 166, 52, 1.0 * row_fade),
-                    if row.is_unconfirmed { "CAS?" } else { "CAS" },
-                ),
-                ThreatCategory::AtgmHeli => (
-                    rgba(255, 152, 24, 1.0 * row_fade),
-                    rgba(255, 152, 24, 0.22 * row_fade),
-                    rgba(255, 174, 62, 0.74 * row_fade),
-                    rgba(255, 202, 108, 1.0 * row_fade),
-                    rgba(255, 172, 68, 1.0 * row_fade),
-                    if row.is_unconfirmed { "ПТУР?" } else { "ПТУР" },
-                ),
+                ThreatCategory::Spaa => {
+                    let lbl = if row.is_unconfirmed { "ЗСУ?" } else { "ЗСУ" };
+                    if spaa_hl {
+                        let (a, bg, brd, fg, veh) =
+                            alert_accent_palette(p.cfg.alert_spaa.color, row_fade, 0.24);
+                        (a, bg, brd, fg, veh, lbl)
+                    } else {
+                        (
+                            rgba(165, 178, 196, 0.72 * row_fade),
+                            rgba(148, 162, 182, 0.14 * row_fade),
+                            rgba(165, 178, 196, 0.34 * row_fade),
+                            rgba(196, 206, 222, 0.90 * row_fade),
+                            rgba(244, 247, 252, 0.98 * row_fade),
+                            lbl,
+                        )
+                    }
+                }
+                ThreatCategory::NukeCarrier => {
+                    if cas_hl {
+                        let (a, bg, brd, fg, veh) =
+                            alert_accent_palette(p.cfg.alert_cas_nuke.color, row_fade, 0.28);
+                        (a, bg, brd, fg, veh, "☢ ЯДР")
+                    } else {
+                        (
+                            rgba(90, 205, 255, 0.96 * row_fade),
+                            rgba(90, 205, 255, 0.16 * row_fade),
+                            rgba(110, 215, 255, 0.56 * row_fade),
+                            rgba(176, 232, 255, 0.98 * row_fade),
+                            rgba(178, 232, 255, 0.98 * row_fade),
+                            "☢ ЯДР",
+                        )
+                    }
+                }
+                ThreatCategory::DangerousCas => {
+                    let lbl = if row.is_unconfirmed { "CAS?" } else { "CAS" };
+                    if cas_hl {
+                        let (a, bg, brd, fg, veh) =
+                            alert_accent_palette(p.cfg.alert_cas_nuke.color, row_fade, 0.22);
+                        (a, bg, brd, fg, veh, lbl)
+                    } else {
+                        (
+                            rgba(90, 205, 255, 0.96 * row_fade),
+                            rgba(90, 205, 255, 0.16 * row_fade),
+                            rgba(110, 215, 255, 0.56 * row_fade),
+                            rgba(176, 232, 255, 0.98 * row_fade),
+                            rgba(178, 232, 255, 0.98 * row_fade),
+                            lbl,
+                        )
+                    }
+                }
+                ThreatCategory::AtgmHeli => {
+                    let lbl = if row.is_unconfirmed { "ПТУР?" } else { "ПТУР" };
+                    if cas_hl {
+                        let (a, bg, brd, fg, veh) =
+                            alert_accent_palette(p.cfg.alert_cas_nuke.color, row_fade, 0.22);
+                        (a, bg, brd, fg, veh, lbl)
+                    } else {
+                        (
+                            rgba(90, 205, 255, 0.96 * row_fade),
+                            rgba(90, 205, 255, 0.16 * row_fade),
+                            rgba(110, 215, 255, 0.56 * row_fade),
+                            rgba(176, 232, 255, 0.98 * row_fade),
+                            rgba(178, 232, 255, 0.98 * row_fade),
+                            lbl,
+                        )
+                    }
+                }
                 ThreatCategory::StandardAir => (
                     rgba(90, 205, 255, 0.96 * row_fade),
                     rgba(90, 205, 255, 0.16 * row_fade),
@@ -672,12 +717,19 @@ fn draw_enemy_roster_widget(
 
         // Subtle translucent row highlight when card backdrop is active (or faint warning for top threats)
         if bg_alpha > 0.01 {
-            let row_tint = if row.alive && !row.is_ally && row.is_revenge_threat {
-                rgba(255, 180, 0, 0.11 * row_fade)
-            } else if row.alive && !row.is_ally && row.category == ThreatCategory::Spaa {
-                rgba(255, 59, 48, 0.09 * row_fade)
-            } else if row.alive && !row.is_ally && row.category.is_high_priority_cas_or_nuke() {
-                rgba(255, 149, 0, 0.09 * row_fade)
+            let row_tint = if rev_hl && row.alive && !row.is_ally && row.is_revenge_threat {
+                let [rr, rg, rb] = p.cfg.alert_revenge.color;
+                rgba(rr, rg, rb, 0.11 * row_fade)
+            } else if spaa_hl && row.alive && !row.is_ally && row.category == ThreatCategory::Spaa {
+                let [sr, sg, sb] = p.cfg.alert_spaa.color;
+                rgba(sr, sg, sb, 0.09 * row_fade)
+            } else if cas_hl
+                && row.alive
+                && !row.is_ally
+                && row.category.is_high_priority_cas_or_nuke()
+            {
+                let [cr, cg, cb] = p.cfg.alert_cas_nuke.color;
+                rgba(cr, cg, cb, 0.09 * row_fade)
             } else if vis_idx % 2 == 1 {
                 rgba(255, 255, 255, 0.03 * row_fade)
             } else {
@@ -715,16 +767,32 @@ fn draw_enemy_roster_widget(
         );
         cursor_x += class_pill_w + 5.0 * s;
 
-        // 3. Revenge threat warning badge (for alive revenge killers)
-        if row.alive && row.is_revenge_threat {
+        // 3. Revenge threat warning badge (for alive revenge killers when Revenge Tracker is enabled)
+        if rev_hl && row.alive && row.is_revenge_threat {
+            let [rr, rg, rb] = p.cfg.alert_revenge.color;
             let rev_pill = rect(cursor_x, pill_y, revenge_pill_w, pill_h);
-            r.fill_round_rect(rev_pill, 3.5, rgba(255, 196, 0, 0.24 * row_fade));
-            r.stroke_round_rect(rev_pill, 3.5, 1.0, rgba(255, 208, 36, 0.92 * row_fade));
+            r.fill_round_rect(rev_pill, 3.5, rgba(rr, rg, rb, 0.24 * row_fade));
+            r.stroke_round_rect(
+                rev_pill,
+                3.5,
+                1.0,
+                rgba(
+                    mix_u8(rr, 255, 0.16),
+                    mix_u8(rg, 255, 0.16),
+                    mix_u8(rb, 255, 0.16),
+                    0.92 * row_fade,
+                ),
+            );
             r.draw_text_styled(
                 "⚠",
                 &r.styles.badge,
                 rev_pill,
-                rgba(255, 218, 64, 1.0 * row_fade),
+                rgba(
+                    mix_u8(rr, 255, 0.30),
+                    mix_u8(rg, 255, 0.30),
+                    mix_u8(rb, 255, 0.30),
+                    1.0 * row_fade,
+                ),
                 2,
                 false,
             );
@@ -747,10 +815,13 @@ fn draw_enemy_roster_widget(
             !row.alive,
         );
 
-        // 5. Primary column: Vehicle Name (left-aligned, bold for threats, ellipsis-trimmed, zero overlap)
+        // 5. Primary column: Vehicle Name (left-aligned, bold for enabled threats, ellipsis-trimmed, zero overlap)
         let veh_w = (nick_x - col_gap - cursor_x).max(48.0 * s);
-        let use_bold =
-            row.alive && (row.is_revenge_threat || row.category != ThreatCategory::Ground);
+        let threat_active = (rev_hl && row.is_revenge_threat)
+            || (spaa_hl && row.category == ThreatCategory::Spaa)
+            || (cas_hl && row.category.is_high_priority_cas_or_nuke())
+            || row.category == ThreatCategory::StandardAir;
+        let use_bold = row.alive && threat_active;
         r.draw_text_styled(
             &row.vehicle,
             if use_bold {
@@ -1041,14 +1112,18 @@ fn draw_settings_panel(
     s: f32,
     hits: &mut FrameHitMap,
 ) {
-    let w = (416.0 * s).min(sw - 16.0);
+    let w = (426.0 * s).min(sw - 16.0);
     let update_block_h = match p.updater.state {
         UpdateCheckState::Available => 98.0,
         UpdateCheckState::Error => 78.0,
         UpdateCheckState::Downloading | UpdateCheckState::Installing => 72.0,
         _ => 64.0,
     };
-    let h = ((546.0 + update_block_h) * s).min(sh - 16.0);
+    let active_drawer = p
+        .expanded_alert
+        .filter(|&cue| p.cfg.alert_rule(cue).enabled);
+    let alert_drawer_h = if active_drawer.is_some() { 94.0 } else { 0.0 };
+    let h = ((558.0 + alert_drawer_h + update_block_h) * s).min(sh - 16.0);
     let x = (p.cfg.pos_settings_panel.0 * sw).clamp(8.0, (sw - w - 8.0).max(8.0));
     let y = (p.cfg.pos_settings_panel.1 * sh).clamp(8.0, (sh - h - 8.0).max(8.0));
     let panel = rect(x, y, w, h);
@@ -1262,13 +1337,15 @@ fn draw_settings_panel(
     );
     cy += 6.0 * s;
 
-    // 4. Sound Cues
-    draw_checkbox(
+    // 4. Modernized Alerts & Sound Cues (per-alert toggles, sound switch, inline drawer)
+    draw_toggle_switch(
         r,
-        rect(x + pad, cy, half_w, 21.0 * s),
+        rect(x + pad, cy, w - 2.0 * pad, 21.0 * s),
         s,
-        "Звуковые сигналы",
+        "Звуковые сигналы (общий)",
         p.cfg.sound_enabled,
+        false,
+        rgba(52, 199, 89, 0.94),
         InteractiveControl::ToggleSoundMaster,
         hits,
     );
@@ -1280,52 +1357,39 @@ fn draw_settings_panel(
         cy,
         w - 2.0 * pad,
         s,
-        "Громкость сигналов",
+        "Общая громкость",
         &format!("{:.0}%", p.cfg.sound_volume * 100.0),
         p.cfg.sound_volume,
         InteractiveControl::VolumeSlider,
         hits,
     );
-    cy += 25.0 * s;
+    cy += 26.0 * s;
 
-    let sound_rows = [
-        (
-            "Вражеская ЗСУ (SPAA)",
-            p.cfg.sound_spaa,
-            InteractiveControl::ToggleSoundSpaa,
-            SoundCueKind::SpaaDetected,
-        ),
-        (
-            "Опасная авиация / Ядерка",
-            p.cfg.sound_cas_nuke,
-            InteractiveControl::ToggleSoundCas,
-            SoundCueKind::CasOrNukeDetected,
-        ),
-        (
-            "Трекер «Мстителя»",
-            p.cfg.sound_revenge,
-            InteractiveControl::ToggleSoundRevenge,
-            SoundCueKind::RevengeThreat,
-        ),
+    let alert_rows = [
+        ("Вражеская ЗСУ (SPAA)", SoundCueKind::SpaaDetected),
+        ("Опасная авиация / Ядерка", SoundCueKind::CasOrNukeDetected),
+        ("Трекер «Мстителя»", SoundCueKind::RevengeThreat),
     ];
 
-    for (label, checked, ctrl, cue) in sound_rows {
-        draw_checkbox(
+    for (label, cue) in alert_rows {
+        let rule = p.cfg.alert_rule(cue);
+        let is_expanded = active_drawer == Some(cue);
+        cy += draw_alert_rule_row(
             r,
-            rect(x + pad, cy, w - 2.0 * pad - 54.0 * s, 20.0 * s),
+            x + pad,
+            cy,
+            w - 2.0 * pad,
             s,
             label,
-            checked,
-            ctrl,
+            cue,
+            rule,
+            p.cfg.sound_enabled,
+            is_expanded,
             hits,
         );
-        let test_btn = rect(x + w - pad - 48.0 * s, cy + 1.0 * s, 48.0 * s, 18.0 * s);
-        r.fill_round_rect(test_btn, 4.0, rgba(255, 255, 255, 0.08));
-        r.stroke_round_rect(test_btn, 4.0, 1.0, rgba(255, 255, 255, 0.20));
-        r.draw_text_shadowed("ТЕСТ", &r.styles.badge, test_btn, rgba(190, 215, 255, 0.98), 2);
-        hits.controls
-            .push((InteractiveControl::TestSound(cue), test_btn));
-        cy += 22.0 * s;
+        if is_expanded {
+            cy += draw_alert_settings_drawer(r, x + pad, cy, w - 2.0 * pad, s, cue, rule, hits);
+        }
     }
 
     cy += 4.0 * s;
@@ -1731,8 +1795,39 @@ fn draw_slider_row(
     ctrl: InteractiveControl,
     hits: &mut FrameHitMap,
 ) {
+    draw_colored_slider_row(
+        r,
+        x,
+        y,
+        w,
+        s,
+        label,
+        val_str,
+        norm,
+        rgba(76, 166, 255, 0.94),
+        0.46,
+        ctrl,
+        hits,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_colored_slider_row(
+    r: &D2DRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    s: f32,
+    label: &str,
+    val_str: &str,
+    norm: f32,
+    fill_color: D2D1_COLOR_F,
+    label_ratio: f32,
+    ctrl: InteractiveControl,
+    hits: &mut FrameHitMap,
+) {
     let t = norm.clamp(0.0, 1.0);
-    let label_w = w * 0.46;
+    let label_w = w * label_ratio;
     r.draw_text_shadowed(
         label,
         &r.styles.small,
@@ -1756,7 +1851,7 @@ fn draw_slider_row(
     r.fill_round_rect(
         rect(track_x, bar_y, (track_w * t).max(bar_h), bar_h),
         bar_h * 0.5,
-        rgba(76, 166, 255, 0.94),
+        fill_color,
     );
 
     let knob_r = 5.5 * s;
@@ -1776,6 +1871,460 @@ fn draw_slider_row(
     );
 
     hits.controls.push((ctrl, hit_rect));
+}
+
+#[inline]
+fn mix_u8(a: u8, b: u8, t: f32) -> u8 {
+    let v = (a as f32) + ((b as f32) - (a as f32)) * t.clamp(0.0, 1.0);
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn alert_accent_palette(
+    rgb: [u8; 3],
+    fade: f32,
+    pill_bg_alpha: f32,
+) -> (
+    D2D1_COLOR_F,
+    D2D1_COLOR_F,
+    D2D1_COLOR_F,
+    D2D1_COLOR_F,
+    D2D1_COLOR_F,
+) {
+    let [r, g, b] = rgb;
+    (
+        rgba(r, g, b, 1.0 * fade),
+        rgba(r, g, b, pill_bg_alpha * fade),
+        rgba(
+            mix_u8(r, 255, 0.16),
+            mix_u8(g, 255, 0.16),
+            mix_u8(b, 255, 0.16),
+            0.80 * fade,
+        ),
+        rgba(
+            mix_u8(r, 255, 0.38),
+            mix_u8(g, 255, 0.38),
+            mix_u8(b, 255, 0.38),
+            1.0 * fade,
+        ),
+        rgba(
+            mix_u8(r, 255, 0.22),
+            mix_u8(g, 255, 0.22),
+            mix_u8(b, 255, 0.22),
+            1.0 * fade,
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toggle_switch(
+    r: &D2DRenderer,
+    bounds: D2D_RECT_F,
+    s: f32,
+    label: &str,
+    checked: bool,
+    disabled: bool,
+    on_color: D2D1_COLOR_F,
+    ctrl: InteractiveControl,
+    hits: &mut FrameHitMap,
+) {
+    let track_w = 28.0 * s;
+    let track_h = 15.0 * s;
+    let ty = bounds.top + ((bounds.bottom - bounds.top) - track_h) * 0.5;
+    let track = rect(bounds.left, ty, track_w, track_h);
+    let rad = track_h * 0.5;
+
+    let alpha_mul = if disabled { 0.38 } else { 1.0 };
+    if checked {
+        let mut fill = on_color;
+        fill.a *= alpha_mul;
+        r.fill_round_rect(track, rad, fill);
+    } else {
+        r.fill_round_rect(track, rad, rgba(255, 255, 255, 0.14 * alpha_mul));
+        r.stroke_round_rect(track, rad, 1.0, rgba(255, 255, 255, 0.28 * alpha_mul));
+    }
+
+    let knob_pad = 2.0 * s;
+    let knob_d = track_h - 2.0 * knob_pad;
+    let knob_x = if checked {
+        track.right - knob_pad - knob_d
+    } else {
+        track.left + knob_pad
+    };
+    r.fill_round_rect(
+        rect(knob_x, ty + knob_pad, knob_d, knob_d),
+        knob_d * 0.5,
+        rgba(248, 250, 255, if checked { 1.0 } else { 0.84 } * alpha_mul),
+    );
+
+    if !label.is_empty() {
+        r.draw_text_shadowed(
+            label,
+            &r.styles.small,
+            rect(
+                bounds.left + track_w + 8.0 * s,
+                bounds.top,
+                (bounds.right - bounds.left - track_w - 8.0 * s).max(20.0),
+                bounds.bottom - bounds.top,
+            ),
+            if disabled {
+                rgba(155, 165, 182, 0.52)
+            } else if checked {
+                rgba(232, 238, 248, 0.98)
+            } else {
+                rgba(165, 176, 194, 0.78)
+            },
+            0,
+        );
+    }
+
+    if !disabled {
+        hits.controls.push((ctrl, bounds));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_alert_rule_row(
+    r: &D2DRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    s: f32,
+    label: &str,
+    cue: SoundCueKind,
+    rule: &AlertRuleConfig,
+    master_sound_enabled: bool,
+    expanded: bool,
+    hits: &mut FrameHitMap,
+) -> f32 {
+    let row_h = 24.0 * s;
+    let gap = 4.0 * s;
+    let test_w = 44.0 * s;
+    let gear_w = 22.0 * s;
+    let snd_w = 26.0 * s;
+    let right_controls_w = snd_w + gear_w + test_w + gap * 3.0;
+    let main_w = (w - right_controls_w).max(120.0 * s);
+
+    let [ar, ag, ab] = rule.color;
+    let accent = rgba(ar, ag, ab, 0.95);
+
+    // 1. Modern Toggle Switch + Accent Dot + Label (controls feature/highlight)
+    let toggle_bounds = rect(x, y, main_w, row_h);
+    let track_w = 28.0 * s;
+    let track_h = 15.0 * s;
+    let ty = y + (row_h - track_h) * 0.5;
+    let track = rect(x, ty, track_w, track_h);
+    let rad = track_h * 0.5;
+
+    if rule.enabled {
+        r.fill_round_rect(track, rad, rgba(ar, ag, ab, 0.90));
+    } else {
+        r.fill_round_rect(track, rad, rgba(255, 255, 255, 0.12));
+        r.stroke_round_rect(track, rad, 1.0, rgba(255, 255, 255, 0.25));
+    }
+    let knob_pad = 2.0 * s;
+    let knob_d = track_h - 2.0 * knob_pad;
+    let knob_x = if rule.enabled {
+        track.right - knob_pad - knob_d
+    } else {
+        track.left + knob_pad
+    };
+    r.fill_round_rect(
+        rect(knob_x, ty + knob_pad, knob_d, knob_d),
+        knob_d * 0.5,
+        rgba(248, 250, 255, if rule.enabled { 1.0 } else { 0.72 }),
+    );
+
+    // Subtle color dot next to label
+    let dot_d = 6.0 * s;
+    let dot_x = x + track_w + 7.0 * s;
+    let dot_y = y + (row_h - dot_d) * 0.5;
+    r.fill_round_rect(
+        rect(dot_x, dot_y, dot_d, dot_d),
+        dot_d * 0.5,
+        rgba(ar, ag, ab, if rule.enabled { 0.96 } else { 0.30 }),
+    );
+
+    let label_x = dot_x + dot_d + 6.0 * s;
+    r.draw_text_shadowed(
+        label,
+        &r.styles.small,
+        rect(label_x, y, (main_w - (label_x - x)).max(24.0), row_h),
+        if rule.enabled {
+            rgba(232, 238, 248, 0.98)
+        } else {
+            rgba(148, 158, 176, 0.48)
+        },
+        0,
+    );
+    hits.controls
+        .push((InteractiveControl::ToggleAlertEnabled(cue), toggle_bounds));
+
+    // 2. Separate Sound Toggle Button (🔊 / 🔇) — dimmed & disabled when main toggle is OFF
+    let btn_h = 19.0 * s;
+    let btn_y = y + (row_h - btn_h) * 0.5;
+    let snd_x = x + w - test_w - gap - gear_w - gap - snd_w;
+    let snd_rect = rect(snd_x, btn_y, snd_w, btn_h);
+    let sound_active = rule.enabled && rule.sound_enabled;
+    let sound_audible = sound_active && master_sound_enabled;
+
+    let (snd_bg, snd_brd, snd_fg, snd_icon) = if !rule.enabled {
+        (
+            rgba(255, 255, 255, 0.03),
+            rgba(255, 255, 255, 0.09),
+            rgba(140, 150, 168, 0.34),
+            if rule.sound_enabled { "🔊" } else { "🔇" },
+        )
+    } else if sound_audible {
+        (
+            rgba(64, 180, 255, 0.20),
+            rgba(86, 198, 255, 0.72),
+            rgba(162, 224, 255, 1.0),
+            "🔊",
+        )
+    } else if sound_active {
+        // Sound enabled on item, but master switch is muted
+        (
+            rgba(255, 196, 0, 0.14),
+            rgba(255, 196, 0, 0.45),
+            rgba(245, 214, 120, 0.82),
+            "🔊",
+        )
+    } else {
+        (
+            rgba(255, 90, 82, 0.10),
+            rgba(255, 105, 96, 0.36),
+            rgba(182, 146, 150, 0.78),
+            "🔇",
+        )
+    };
+    r.fill_round_rect(snd_rect, 4.0, snd_bg);
+    r.stroke_round_rect(snd_rect, 4.0, 1.0, snd_brd);
+    r.draw_text_shadowed(snd_icon, &r.styles.badge, snd_rect, snd_fg, 2);
+    if rule.enabled {
+        hits.controls
+            .push((InteractiveControl::ToggleAlertSound(cue), snd_rect));
+    }
+
+    // 3. Compact Gear Button (⚙) — opens individual sound/volume/color settings drawer
+    let gear_x = snd_x + snd_w + gap;
+    let gear_rect = rect(gear_x, btn_y, gear_w, btn_h);
+    let (gear_bg, gear_brd, gear_fg) = if !rule.enabled {
+        (
+            rgba(255, 255, 255, 0.03),
+            rgba(255, 255, 255, 0.09),
+            rgba(140, 150, 168, 0.34),
+        )
+    } else if expanded {
+        (
+            rgba(ar, ag, ab, 0.24),
+            accent,
+            rgba(248, 250, 255, 1.0),
+        )
+    } else {
+        (
+            rgba(255, 255, 255, 0.07),
+            rgba(255, 255, 255, 0.20),
+            rgba(204, 216, 234, 0.94),
+        )
+    };
+    r.fill_round_rect(gear_rect, 4.0, gear_bg);
+    r.stroke_round_rect(gear_rect, 4.0, 1.0, gear_brd);
+    r.draw_text_shadowed("⚙", &r.styles.badge, gear_rect, gear_fg, 2);
+    if rule.enabled {
+        hits.controls
+            .push((InteractiveControl::ExpandAlertSettings(cue), gear_rect));
+    }
+
+    // 4. «ТЕСТ» Button — plays this alert's selected sound at its individual volume (even if muted!)
+    let test_x = x + w - test_w;
+    let test_rect = rect(test_x, btn_y, test_w, btn_h);
+    if rule.enabled {
+        r.fill_round_rect(test_rect, 4.0, rgba(255, 255, 255, 0.08));
+        r.stroke_round_rect(test_rect, 4.0, 1.0, rgba(255, 255, 255, 0.22));
+        r.draw_text_shadowed(
+            "ТЕСТ",
+            &r.styles.badge,
+            test_rect,
+            rgba(190, 218, 255, 0.98),
+            2,
+        );
+        hits.controls
+            .push((InteractiveControl::TestSound(cue), test_rect));
+    } else {
+        r.fill_round_rect(test_rect, 4.0, rgba(255, 255, 255, 0.03));
+        r.stroke_round_rect(test_rect, 4.0, 1.0, rgba(255, 255, 255, 0.09));
+        r.draw_text_shadowed(
+            "ТЕСТ",
+            &r.styles.badge,
+            test_rect,
+            rgba(140, 150, 168, 0.34),
+            2,
+        );
+    }
+
+    row_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_alert_settings_drawer(
+    r: &D2DRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    s: f32,
+    cue: SoundCueKind,
+    rule: &AlertRuleConfig,
+    hits: &mut FrameHitMap,
+) -> f32 {
+    let drawer_h = 88.0 * s;
+    let top_margin = 2.0 * s;
+    let bottom_margin = 4.0 * s;
+    let card = rect(x, y + top_margin, w, drawer_h);
+    let [ar, ag, ab] = rule.color;
+
+    r.fill_round_rect(card, 5.5, rgba(8, 11, 18, 0.92));
+    r.stroke_round_rect(card, 5.5, 1.0, rgba(ar, ag, ab, 0.45));
+    // Left accent bar inside the drawer matching this alert's highlight color
+    r.fill_round_rect(
+        rect(card.left + 1.5 * s, card.top + 5.0 * s, 2.5 * s, drawer_h - 10.0 * s),
+        1.25,
+        rgba(ar, ag, ab, 0.92),
+    );
+
+    let pad_l = 10.0 * s;
+    let pad_r = 8.0 * s;
+    let inner_x = card.left + pad_l;
+    let inner_w = w - pad_l - pad_r;
+    let mut cy = card.top + 6.0 * s;
+
+    // Row 1: Sound file display + [ФАЙЛ...] [ПРЕСЕТ] [СБРОС]
+    let btn_gap = 4.0 * s;
+    let file_w = 52.0 * s;
+    let preset_w = 52.0 * s;
+    let reset_w = 46.0 * s;
+    let btns_total = file_w + preset_w + reset_w + btn_gap * 2.0;
+    let sound_lbl_w = (inner_w - btns_total - 6.0 * s).max(60.0 * s);
+    let sound_name = sound_display_name(cue, &rule.sound_path);
+
+    r.draw_text_shadowed(
+        &format!("Звук: {}", sound_name),
+        &r.styles.metric_lbl,
+        rect(inner_x, cy, sound_lbl_w, 19.0 * s),
+        rgba(206, 218, 236, 0.96),
+        0,
+    );
+
+    let btn_h = 18.0 * s;
+    let mut bx = card.right - pad_r - btns_total;
+
+    let file_btn = rect(bx, cy + 0.5 * s, file_w, btn_h);
+    r.fill_round_rect(file_btn, 3.5, rgba(76, 166, 255, 0.18));
+    r.stroke_round_rect(file_btn, 3.5, 1.0, rgba(76, 166, 255, 0.65));
+    r.draw_text_shadowed("ФАЙЛ...", &r.styles.badge_sm, file_btn, rgba(162, 218, 255, 1.0), 2);
+    hits.controls
+        .push((InteractiveControl::AlertPickSoundFile(cue), file_btn));
+    bx += file_w + btn_gap;
+
+    let preset_btn = rect(bx, cy + 0.5 * s, preset_w, btn_h);
+    r.fill_round_rect(preset_btn, 3.5, rgba(255, 255, 255, 0.08));
+    r.stroke_round_rect(preset_btn, 3.5, 1.0, rgba(255, 255, 255, 0.22));
+    r.draw_text_shadowed("ПРЕСЕТ", &r.styles.badge_sm, preset_btn, rgba(218, 228, 244, 0.96), 2);
+    hits.controls
+        .push((InteractiveControl::AlertCycleBuiltinSound(cue), preset_btn));
+    bx += preset_w + btn_gap;
+
+    let is_default_sound = rule.sound_path.trim().is_empty();
+    let reset_btn = rect(bx, cy + 0.5 * s, reset_w, btn_h);
+    r.fill_round_rect(
+        reset_btn,
+        3.5,
+        if is_default_sound {
+            rgba(255, 255, 255, 0.04)
+        } else {
+            rgba(255, 149, 0, 0.16)
+        },
+    );
+    r.stroke_round_rect(
+        reset_btn,
+        3.5,
+        1.0,
+        if is_default_sound {
+            rgba(255, 255, 255, 0.12)
+        } else {
+            rgba(255, 165, 36, 0.65)
+        },
+    );
+    r.draw_text_shadowed(
+        "СБРОС",
+        &r.styles.badge_sm,
+        reset_btn,
+        if is_default_sound {
+            rgba(148, 158, 174, 0.50)
+        } else {
+            rgba(255, 206, 118, 1.0)
+        },
+        2,
+    );
+    hits.controls
+        .push((InteractiveControl::AlertResetSound(cue), reset_btn));
+
+    cy += 24.0 * s;
+
+    // Row 2: Dedicated individual volume slider (0–100%)
+    draw_colored_slider_row(
+        r,
+        inner_x,
+        cy,
+        inner_w,
+        s,
+        "Громкость сигнала",
+        &format!("{:.0}%", rule.volume * 100.0),
+        rule.volume,
+        rgba(ar, ag, ab, 0.94),
+        0.38,
+        InteractiveControl::AlertVolumeSlider(cue),
+        hits,
+    );
+
+    cy += 25.0 * s;
+
+    // Row 3: Highlight accent color selector (compact circular swatches)
+    r.draw_text_shadowed(
+        "Цвет подсветки:",
+        &r.styles.metric_lbl,
+        rect(inner_x, cy, 112.0 * s, 20.0 * s),
+        rgba(196, 208, 226, 0.94),
+        0,
+    );
+
+    let swatch_sz = 15.0 * s;
+    let swatch_gap = 7.0 * s;
+    let total_swatches_w = (ALERT_COLOR_PALETTE.len() as f32) * swatch_sz
+        + ((ALERT_COLOR_PALETTE.len() - 1) as f32) * swatch_gap;
+    let mut sx = card.right - pad_r - total_swatches_w;
+    let sy = cy + (20.0 * s - swatch_sz) * 0.5;
+
+    for rgb in ALERT_COLOR_PALETTE {
+        let swatch = rect(sx, sy, swatch_sz, swatch_sz);
+        let selected = rule.color == rgb;
+        r.fill_round_rect(swatch, swatch_sz * 0.5, rgba(rgb[0], rgb[1], rgb[2], 0.96));
+        if selected {
+            let ring = rect(
+                swatch.left - 2.0 * s,
+                swatch.top - 2.0 * s,
+                swatch_sz + 4.0 * s,
+                swatch_sz + 4.0 * s,
+            );
+            r.stroke_round_rect(ring, (swatch_sz + 4.0 * s) * 0.5, 1.6, rgba(255, 255, 255, 0.98));
+        } else {
+            r.stroke_round_rect(swatch, swatch_sz * 0.5, 1.0, rgba(255, 255, 255, 0.24));
+        }
+        hits.controls
+            .push((InteractiveControl::AlertPickColor(cue, rgb), swatch));
+        sx += swatch_sz + swatch_gap;
+    }
+
+    drawer_h + top_margin + bottom_margin
 }
 
 fn draw_checkbox(
