@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub const WM_APP_SNAPSHOT_UPDATED: u32 = 0x8001;
 
 const MAX_PENDING_CANDIDATE_EVENTS: usize = 64;
-const OCR_SCAN_COOLDOWN_MS: u64 = 750;
+const OCR_SCAN_COOLDOWN_MS: u64 = 500;
 const EMPTY_POLLS_BEFORE_RESYNC: u32 = 8;
 
 pub enum WorkerCommand {
@@ -450,7 +450,7 @@ pub fn run_telemetry_worker(
                             &db,
                             &loadout_db,
                         );
-                    } else if !ind.valid {
+                    } else {
                         tactical_advisor.mark_returned_to_spawn_screen();
                         if cfg.enable_screen_ocr
                             && cfg.show_tactical_hud
@@ -935,7 +935,6 @@ fn observe_local_vehicle_from_event(
             }
             if victim.canonical_key == my_nick {
                 advisor.record_player_spawn(&victim.vehicle, None, tactical_db, loadout_db);
-                advisor.mark_returned_to_spawn_screen();
             }
         }
         CombatEvent::CriticalOrFire { attacker, .. }
@@ -947,7 +946,6 @@ fn observe_local_vehicle_from_event(
         CombatEvent::SelfDeath { victim, .. } => {
             if victim.canonical_key == my_nick {
                 advisor.record_player_spawn(&victim.vehicle, None, tactical_db, loadout_db);
-                advisor.mark_returned_to_spawn_screen();
             }
         }
         CombatEvent::ZoneCapture {

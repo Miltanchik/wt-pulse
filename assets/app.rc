@@ -3,8 +3,8 @@
 1 RT_MANIFEST "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,2,1,0
-PRODUCTVERSION 1,2,1,0
+FILEVERSION 1,2,2,0
+PRODUCTVERSION 1,2,2,0
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
@@ -12,11 +12,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WT Pulse Open Companion"
             VALUE "FileDescription", "WT Pulse Tactical Overlay for War Thunder"
-            VALUE "FileVersion", "1.2.1"
+            VALUE "FileVersion", "1.2.2"
             VALUE "InternalName", "wt-pulse.exe"
             VALUE "OriginalFilename", "wt-pulse.exe"
             VALUE "ProductName", "WT Pulse"
-            VALUE "ProductVersion", "1.2.1"
+            VALUE "ProductVersion", "1.2.2"
         END
     END
     BLOCK "VarFileInfo"

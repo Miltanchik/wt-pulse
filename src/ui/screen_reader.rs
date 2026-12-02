@@ -55,6 +55,50 @@ impl BgraFrame {
         let idx = (y * self.width + x) * 4;
         (self.pixels[idx + 2], self.pixels[idx + 1], self.pixels[idx])
     }
+
+    /// 2x bilinear upscale with gentle contrast boost so small 13-15px War Thunder HUD fonts
+    /// (like "Очки возрождения: 1427") are recognized cleanly by Windows WinRT OCR.
+    fn upscale_2x_for_ocr(&self) -> BgraFrame {
+        let nw = self.width * 2;
+        let nh = self.height * 2;
+        let mut out = vec![0u8; nw * nh * 4];
+        for ny in 0..nh {
+            let sy = (ny as f32) * 0.5;
+            let y0 = (sy.floor() as usize).min(self.height - 1);
+            let y1 = (y0 + 1).min(self.height - 1);
+            let fy = sy - (y0 as f32);
+
+            for nx in 0..nw {
+                let sx = (nx as f32) * 0.5;
+                let x0 = (sx.floor() as usize).min(self.width - 1);
+                let x1 = (x0 + 1).min(self.width - 1);
+                let fx = sx - (x0 as f32);
+
+                let idx00 = (y0 * self.width + x0) * 4;
+                let idx10 = (y0 * self.width + x1) * 4;
+                let idx01 = (y1 * self.width + x0) * 4;
+                let idx11 = (y1 * self.width + x1) * 4;
+                let dst = (ny * nw + nx) * 4;
+
+                for c in 0..3 {
+                    let v00 = self.pixels[idx00 + c] as f32;
+                    let v10 = self.pixels[idx10 + c] as f32;
+                    let v01 = self.pixels[idx01 + c] as f32;
+                    let v11 = self.pixels[idx11 + c] as f32;
+                    let top = v00 + (v10 - v00) * fx;
+                    let bot = v01 + (v11 - v01) * fx;
+                    let v = top + (bot - top) * fy;
+                    out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                out[dst + 3] = 255;
+            }
+        }
+        BgraFrame {
+            width: nw,
+            height: nh,
+            pixels: out,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,19 +155,27 @@ impl WtScreenReader {
         let _ = self.ensure_ocr()?;
         let mut obs = SpawnScreenObservation::default();
 
-        // 1. Top-Right ROI: "Очки возрождения: X" / "Spawn Points: X"
-        let sp_x = wt_rect.left + ((win_w as f32) * 0.66) as i32;
+        // 1. Top-Right Header ROI: "Очки возрождения: X" / "Spawn Points: X"
+        //    First scan the tight top header strip (y = 0%..6.5%) with 2x upscaling so we read
+        //    War Thunder's exact SP counter ABOVE any overlay widgets or vehicle cards.
+        //    Fall back to a slightly taller strip (0%..13%) only if the tight strip had no match.
+        let sp_x = wt_rect.left + ((win_w as f32) * 0.56) as i32;
         let sp_y = wt_rect.top;
-        let sp_w = ((win_w as f32) * 0.34) as usize;
-        let sp_h = ((win_h as f32) * 0.13) as usize;
-        if let Some(sp_frame) = capture_screen_roi(sp_x, sp_y, sp_w, sp_h) {
-            if let Some(lines) = self.recognize_lines(&sp_frame) {
-                let joined = lines
-                    .iter()
-                    .map(|l| l.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                obs.sp_balance = parse_sp_balance_from_ocr(&joined);
+        let sp_w = ((win_w as f32) * 0.44) as usize;
+        let tight_sp_h = ((win_h as f32) * 0.065) as usize;
+        if let Some(sp_frame) = capture_screen_roi(sp_x, sp_y, sp_w, tight_sp_h) {
+            let upscaled = sp_frame.upscale_2x_for_ocr();
+            if let Some(lines) = self.recognize_lines(&upscaled) {
+                obs.sp_balance = parse_sp_balance_from_ocr_lines(&lines);
+            }
+        }
+        if obs.sp_balance.is_none() {
+            let wide_sp_h = ((win_h as f32) * 0.13) as usize;
+            if let Some(sp_frame) = capture_screen_roi(sp_x, sp_y, sp_w, wide_sp_h) {
+                let upscaled = sp_frame.upscale_2x_for_ocr();
+                if let Some(lines) = self.recognize_lines(&upscaled) {
+                    obs.sp_balance = parse_sp_balance_from_ocr_lines(&lines);
+                }
             }
         }
 
@@ -140,7 +192,8 @@ impl WtScreenReader {
                     // Top-left SP cost corner (strictly ignores BR / crew level / K/D overlays)
                     if let Some(tl) = card.crop(0, 0, (cw * 48) / 100, (ch * 36) / 100) {
                         obs.cost_is_red = has_red_sp_text(&tl);
-                        if let Some(lines) = self.recognize_lines(&tl) {
+                        let tl_up = tl.upscale_2x_for_ocr();
+                        if let Some(lines) = self.recognize_lines(&tl_up) {
                             let raw = lines
                                 .iter()
                                 .map(|l| l.text.as_str())
@@ -581,22 +634,65 @@ fn is_dimmed_eliminated_text(frame: &BgraFrame, line: &OcrLineBox) -> bool {
     (62..=164).contains(&avg_peak_luma) && avg_peak_chroma < 32
 }
 
-/// Parses `"Очки возрождения: 850"` / `"Spawn Points: 850"` from top-right OCR text.
+/// Line-by-line parser for `"Очки возрождения: 1427"` / `"Spawn Points: 1427"`.
+/// Strictly ignores WT Pulse's own overlay lines (`Баланс ОВ:`, `Остаток:`, `Списание:`, `ТАКТИКА`)
+/// so the overlay can NEVER read back its own stale SP value in a feedback loop!
+fn parse_sp_balance_from_ocr_lines(lines: &[OcrLineBox]) -> Option<u32> {
+    // 1. Prefer an individual clean line containing the official War Thunder SP label
+    for line in lines {
+        if is_own_overlay_text(&line.text) {
+            continue;
+        }
+        if let Some(val) = parse_sp_balance_from_ocr(&line.text) {
+            return Some(val);
+        }
+    }
+
+    // 2. Fallback: join ONLY non-overlay lines (handles label and number split onto adjacent OCR boxes)
+    let filtered: Vec<&str> = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .filter(|t| !is_own_overlay_text(t))
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    parse_sp_balance_from_ocr(&filtered.join(" "))
+}
+
+fn is_own_overlay_text(raw: &str) -> bool {
+    let lc = raw.to_lowercase();
+    lc.contains("баланс ов")
+        || lc.contains("тактика")
+        || lc.contains("остаток:")
+        || lc.contains("списание:")
+        || lc.contains("недостаточно")
+        || lc.contains("подвесы")
+        || lc.contains("модификатор")
+        || lc.contains("авиаудар")
+}
+
+/// Parses `"Очки возрождения: 1427"` / `"Spawn Points: 1427"` from top-right OCR text.
+/// Intentionally does NOT match bare `"ов:"` / `"sp:"` so WT Pulse's own `"Баланс ОВ:"` or
+/// vehicle card `"2500 ОВ"` can NEVER hijack the player's SP balance!
 pub fn parse_sp_balance_from_ocr(raw: &str) -> Option<u32> {
+    if is_own_overlay_text(raw) {
+        return None;
+    }
     let lc = raw.to_lowercase();
     let anchors = [
         "очки возрождения",
+        "очки возрожд",
         "возрождения",
         "возрожд",
         "spawn points",
-        "ов:",
-        "sp:",
+        "spawn point",
     ];
 
     for anchor in anchors {
         if let Some(pos) = lc.find(anchor) {
             let after = &lc[pos + anchor.len()..];
-            if let Some(val) = extract_first_sp_integer(after) {
+            if let Some(val) = extract_sp_balance_integer(after) {
                 return Some(val);
             }
         }
@@ -608,6 +704,42 @@ pub fn parse_sp_balance_from_ocr(raw: &str) -> Option<u32> {
 /// Ignores decimals like Battle Rating (`12.7`) or tiny numbers (`< 40`).
 pub fn parse_card_sp_cost(raw: &str) -> Option<u32> {
     extract_first_sp_integer(raw)
+}
+
+/// Extracts the integer immediately following `"Очки возрождения:"` / `"Spawn Points:"`.
+/// - Supports `0..=99999` (including `< 40` when the player spent almost all SP).
+/// - Merges single-space thousand separators produced by OCR (e.g. `"1 427"` -> `1427`).
+/// - Skips decimal numbers like BR (`12.7`).
+fn extract_sp_balance_integer(s: &str) -> Option<u32> {
+    let tokens: Vec<&str> = s
+        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for i in 0..tokens.len() {
+        let tok = tokens[i];
+        if tok.contains('.') || tok.contains(',') {
+            continue;
+        }
+        // Handle OCR space-separated thousands like "1 427" or "2 500"
+        if (1..=2).contains(&tok.len()) && i + 1 < tokens.len() {
+            let next = tokens[i + 1];
+            if next.len() == 3 && next.chars().all(|c| c.is_ascii_digit()) {
+                let merged = format!("{}{}", tok, next);
+                if let Ok(v) = merged.parse::<u32>() {
+                    if v <= 99_999 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        if let Ok(v) = tok.parse::<u32>() {
+            if v <= 99_999 {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn extract_first_sp_integer(s: &str) -> Option<u32> {
@@ -732,9 +864,39 @@ mod tests {
             Some(850)
         );
         assert_eq!(
+            parse_sp_balance_from_ocr("Очки возрождения: 1 427"),
+            Some(1427)
+        );
+        assert_eq!(
+            parse_sp_balance_from_ocr("Очки возрождения: 0"),
+            Some(0)
+        );
+        assert_eq!(
             parse_sp_balance_from_ocr("Spawn Points: 1240"),
             Some(1240)
         );
+        // Must NEVER read WT Pulse's own overlay lines back in a feedback loop!
+        assert_eq!(parse_sp_balance_from_ocr("Баланс ОВ: 1229 ОВ"), None);
+        assert_eq!(parse_sp_balance_from_ocr("2500 ОВ Jaguar A"), None);
+
+        let mixed_lines = vec![
+            OcrLineBox {
+                text: "Очки возрождения: 1427".into(),
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 16,
+            },
+            OcrLineBox {
+                text: "Баланс ОВ: 1229 ОВ".into(),
+                x: 0,
+                y: 40,
+                w: 100,
+                h: 16,
+            },
+        ];
+        assert_eq!(parse_sp_balance_from_ocr_lines(&mixed_lines), Some(1427));
+
         assert_eq!(parse_card_sp_cost("12.7  896"), Some(896));
         assert_eq!(parse_card_sp_cost("11.7"), None);
         assert_eq!(parse_card_sp_cost("150"), Some(150));
