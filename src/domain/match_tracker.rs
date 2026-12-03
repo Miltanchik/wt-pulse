@@ -284,6 +284,11 @@ pub struct MatchTracker {
     /// Eliminated players observed on Tab scoreboard (kept synced with `TacticalAdvisor`).
     tab_eliminated_enemies: HashSet<String>,
     tab_eliminated_allies: HashSet<String>,
+    /// True when `/indicators` reports `army == "air"` for the local player.
+    local_player_in_aircraft: bool,
+    /// Becomes permanently `true` for the match as soon as any human player (local or remote)
+    /// spawns a ground/SPAA/naval unit — distinguishing Combined Ground RB from Air-only RB / SEAD!
+    seen_human_ground_unit: bool,
 }
 
 impl MatchTracker {
@@ -298,6 +303,8 @@ impl MatchTracker {
             disconnected_players: HashMap::with_capacity(24),
             tab_eliminated_enemies: HashSet::with_capacity(16),
             tab_eliminated_allies: HashSet::with_capacity(16),
+            local_player_in_aircraft: false,
+            seen_human_ground_unit: false,
         };
         tracker.set_player_nickname(player_nickname);
         tracker
@@ -321,10 +328,31 @@ impl MatchTracker {
         self.disconnected_players.clear();
         self.tab_eliminated_enemies.clear();
         self.tab_eliminated_allies.clear();
+        self.local_player_in_aircraft = false;
+        self.seen_human_ground_unit = false;
         if !self.my_canonical_nick.is_empty() {
             self.team_graph
                 .force_anchor_local_player(&self.my_canonical_nick);
         }
+    }
+
+    /// Updates local player's active army domain from `/indicators` (`"air"`, `"tank"`, `"boat"`).
+    /// In pure Air RB / SEAD (where `local_player_in_aircraft == true` and ZERO human players
+    /// have spawned any tank/SPAA), anti-tank `CAS` badges & sirens are suppressed to `АВИА`!
+    pub fn observe_local_army(&mut self, army: &str) {
+        let trimmed = army.trim();
+        if trimmed.eq_ignore_ascii_case("air") {
+            self.local_player_in_aircraft = true;
+        } else if trimmed.eq_ignore_ascii_case("tank") || trimmed.eq_ignore_ascii_case("boat") {
+            self.local_player_in_aircraft = false;
+            self.seen_human_ground_unit = true;
+        }
+    }
+
+    /// True when the battle is an Air-only match (Air RB / Air Sim / SEAD event):
+    /// the local player is flying an aircraft and zero human ground/SPAA vehicles exist in the match.
+    pub fn is_air_only_battle(&self) -> bool {
+        self.local_player_in_aircraft && !self.seen_human_ground_unit
     }
 
     /// Removes destroyed vehicles from the visual roster strictly once they cross the 15.0-second mark after death.
@@ -841,6 +869,7 @@ impl MatchTracker {
     }
 
     fn refresh_all_alignments_into(&mut self, pending_cues: &mut Vec<SoundCueKind>) {
+        let air_only = self.is_air_only_battle();
         let keys: Vec<String> = self.players.keys().cloned().collect();
         for k in keys {
             let align = self.team_graph.alignment_of(&k);
@@ -857,7 +886,9 @@ impl MatchTracker {
                     if rec.category == ThreatCategory::Spaa {
                         rec.alerted_for_vehicle = Some(veh_norm);
                         push_unique_cue(pending_cues, SoundCueKind::SpaaDetected);
-                    } else if rec.category.is_high_priority_cas_or_nuke() {
+                    } else if rec.category == ThreatCategory::NukeCarrier
+                        || (!air_only && rec.category.is_high_priority_cas_or_nuke())
+                    {
                         rec.alerted_for_vehicle = Some(veh_norm);
                         push_unique_cue(pending_cues, SoundCueKind::CasOrNukeDetected);
                     }
@@ -878,12 +909,17 @@ impl MatchTracker {
         revenge_max_secs: u64,
         pending_cues: &mut Vec<SoundCueKind>,
     ) {
+        let veh_norm = normalize_vehicle_key(&actor.vehicle);
+        let mut category = db.classify_with_hint(&actor.vehicle, domain_hint);
+        // Any human player (including local player) spotted in a tank/SPAA confirms Combined Ground Battle!
+        if !category.is_air() {
+            self.seen_human_ground_unit = true;
+        }
+
         if !self.my_canonical_nick.is_empty() && actor.canonical_key == self.my_canonical_nick {
             return;
         }
 
-        let veh_norm = normalize_vehicle_key(&actor.vehicle);
-        let mut category = db.classify_with_hint(&actor.vehicle, domain_hint);
         // Preserve a previously confirmed Air classification on the exact same vehicle when a
         // later event arrives without a verb hint (e.g. Crit or Award after `сбил`)
         if domain_hint.is_none() && category == ThreatCategory::Ground {
@@ -948,14 +984,17 @@ impl MatchTracker {
         // Clear `alerted_for_vehicle` upon death so a Backup respawn of the same SPAA/CAS within 15s alerts!
         let mut next_alerted_vehicle = if alive { prev_alerted.clone() } else { None };
 
-        if newly_triggered_revenge {
+        let air_only = self.is_air_only_battle();
+        if newly_triggered_revenge && !air_only {
             push_unique_cue(pending_cues, SoundCueKind::RevengeThreat);
         }
         if alive && is_confirmed_enemy && prev_alerted.as_deref() != Some(veh_norm.as_str()) {
             if category == ThreatCategory::Spaa {
                 push_unique_cue(pending_cues, SoundCueKind::SpaaDetected);
                 next_alerted_vehicle = Some(veh_norm.clone());
-            } else if category.is_high_priority_cas_or_nuke() {
+            } else if category == ThreatCategory::NukeCarrier
+                || (!air_only && category.is_high_priority_cas_or_nuke())
+            {
                 push_unique_cue(pending_cues, SoundCueKind::CasOrNukeDetected);
                 next_alerted_vehicle = Some(veh_norm.clone());
             }
@@ -995,6 +1034,7 @@ impl MatchTracker {
         show_allies: bool,
     ) -> Vec<EnemyDisplayRow> {
         let has_nick = !self.my_canonical_nick.is_empty();
+        let air_only = self.is_air_only_battle();
         let mut rows: Vec<EnemyDisplayRow> = self
             .players
             .values()
@@ -1008,15 +1048,28 @@ impl MatchTracker {
                     TeamAlignment::Unknown => true,
                 }
             })
-            .map(|rec| EnemyDisplayRow {
-                display_name: rec.display_name.clone(),
-                vehicle: rec.vehicle.clone(),
-                category_rank: rec.category.sort_rank(),
-                category: rec.category,
-                alive: rec.alive,
-                is_revenge_threat: rec.is_revenge_threat,
-                is_ally: rec.alignment == TeamAlignment::Friendly,
-                is_unconfirmed: has_nick && rec.alignment == TeamAlignment::Unknown,
+            .map(|rec| {
+                // In pure Air RB / SEAD (zero human ground vehicles), anti-tank CAS/ATGM labels
+                // do not apply — render enemy jets cleanly as `АВИА` (`StandardAir`)!
+                let display_category = if air_only
+                    && matches!(
+                        rec.category,
+                        ThreatCategory::DangerousCas | ThreatCategory::AtgmHeli
+                    ) {
+                    ThreatCategory::StandardAir
+                } else {
+                    rec.category
+                };
+                EnemyDisplayRow {
+                    display_name: rec.display_name.clone(),
+                    vehicle: rec.vehicle.clone(),
+                    category_rank: display_category.sort_rank(),
+                    category: display_category,
+                    alive: rec.alive,
+                    is_revenge_threat: !air_only && rec.is_revenge_threat,
+                    is_ally: rec.alignment == TeamAlignment::Friendly,
+                    is_unconfirmed: has_nick && rec.alignment == TeamAlignment::Unknown,
+                }
             })
             .collect();
 
@@ -1312,5 +1365,63 @@ mod tests {
         // And 15s eviction still cleans it up cleanly!
         assert!(tracker.evict_expired_dead(t0 + Duration::from_secs(15)));
         assert!(tracker.build_enemy_rows(true, false).is_empty());
+    }
+
+    #[test]
+    fn air_only_battle_renders_strike_planes_as_standard_air_while_ground_rb_keeps_cas() {
+        let db = TacticalDatabase::load_embedded_defaults();
+        let mut tracker = MatchTracker::new("Miltunya");
+        let t0 = Instant::now();
+
+        // Local player is flying an aircraft in Air RB / SEAD (`army == "air"`), zero human tanks
+        tracker.observe_local_army("air");
+
+        let ev1 = parse_hud_message(
+            "Miltunya (Су-39) сбил EnemyStrike (A-10A)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        let ev2 = parse_hud_message(
+            "EnemyTornado (◄Tornado IDS) уничтожил weapons/us_aim_9l",
+            true,
+            &db.locale,
+        )
+        .unwrap();
+        let cues1 = tracker.ingest_event(&ev1, &db, t0, 15, 90);
+        let cues2 = tracker.ingest_event(&ev2, &db, t0 + Duration::from_secs(1), 15, 90);
+
+        // No Ground-RB CAS sirens in pure Air RB!
+        assert!(cues1.is_empty());
+        assert!(cues2.is_empty());
+
+        let rows_air_rb = tracker.build_enemy_rows(true, false);
+        assert_eq!(rows_air_rb.len(), 2);
+        assert!(
+            rows_air_rb
+                .iter()
+                .all(|r| r.category == ThreatCategory::StandardAir),
+            "in Air-only battle all jets must display as АВИА (StandardAir), not CAS"
+        );
+
+        // Now a human ground tank appears -> confirms Combined Ground RB!
+        let tank_ev = parse_hud_message(
+            "AllyTank (Т-80БВМ) уничтожил EnemyTank (M1A2)",
+            false,
+            &db.locale,
+        )
+        .unwrap();
+        tracker.ingest_event(&tank_ev, &db, t0 + Duration::from_secs(5), 15, 90);
+
+        let rows_grb = tracker.build_enemy_rows(true, false);
+        let tornado_row = rows_grb
+            .iter()
+            .find(|r| r.display_name == "EnemyTornado")
+            .expect("tornado present");
+        assert_eq!(
+            tornado_row.category,
+            ThreatCategory::DangerousCas,
+            "in Combined Ground RB dedicated strike plane must display as CAS"
+        );
     }
 }

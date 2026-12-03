@@ -1,14 +1,14 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    PostMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, PostMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8003;
@@ -180,6 +180,25 @@ unsafe fn query_pid_is_war_thunder(pid: u32) -> bool {
 
     matches!(
         file_name.as_str(),
-        "aces.exe" | "aces-min-cpu.exe" | "aces_be.exe"
+        "aces.exe" | "aces-min-cpu.exe" | "aces_be.exe" | "aces-be.exe"
     )
+}
+
+/// Finds a visible, non-minimized War Thunder (`DagorWClass`) window so locking Settings
+/// immediately returns mouse/keyboard focus back to the game (preventing lingering desktop cursor).
+pub fn find_running_war_thunder_hwnd() -> Option<HWND> {
+    unsafe {
+        let cls: Vec<u16> = "DagorWClass\0".encode_utf16().collect();
+        let hwnd = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()).ok()?;
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && query_pid_is_war_thunder(pid) {
+            Some(hwnd)
+        } else {
+            None
+        }
+    }
 }

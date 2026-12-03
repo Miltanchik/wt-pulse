@@ -621,32 +621,10 @@ fn load_or_upgrade_cas(path: &Path, builtin: &CasNukeFileSchema) -> CasNukeFileS
     };
 
     if parsed.version.as_str() < builtin.version.as_str() {
-        // Auto-upgrade legacy DB (purges greedy broken short keywords like `su-`, `tiger`, `amx`, `ariete`)
-        // while keeping any custom user exact CAS / helicopter entries.
+        // Auto-upgrade legacy DB cleanly so previously over-classified fighters (`F-4E`, `F-16A`,
+        // `MiG-29`, `Su-27`, etc.) and `☢`-prefixed entries do NOT carry over into `dangerous_cas`!
         let _ = fs::write(path.with_extension("json.bak"), &raw);
-        let mut upgraded = builtin.clone();
-        let mut cas_seen: HashSet<String> = upgraded
-            .dangerous_cas
-            .iter()
-            .map(|s| normalize_vehicle_key(s))
-            .collect();
-        for v in &parsed.dangerous_cas {
-            let k = normalize_vehicle_key(v);
-            if !k.is_empty() && cas_seen.insert(k) {
-                upgraded.dangerous_cas.push(v.clone());
-            }
-        }
-        let mut heli_seen: HashSet<String> = upgraded
-            .atgm_helicopters
-            .iter()
-            .map(|s| normalize_vehicle_key(s))
-            .collect();
-        for v in &parsed.atgm_helicopters {
-            let k = normalize_vehicle_key(v);
-            if !k.is_empty() && heli_seen.insert(k) {
-                upgraded.atgm_helicopters.push(v.clone());
-            }
-        }
+        let upgraded = builtin.clone();
         if let Ok(json) = serde_json::to_string_pretty(&upgraded) {
             let _ = fs::write(path, json);
         }
@@ -794,8 +772,13 @@ mod tests {
             ("KF41 Lynx", ThreatCategory::Ground),
             ("AD-2", ThreatCategory::StandardAir),
             ("AM-1", ThreatCategory::StandardAir),
+            ("F-4E", ThreatCategory::StandardAir),
+            ("AV-8B", ThreatCategory::StandardAir),
+            ("МиГ-29СМТ", ThreatCategory::StandardAir),
+            ("Су-27СМ", ThreatCategory::StandardAir),
+            ("Harrier T.10", ThreatCategory::StandardAir),
             ("▂Су-25К", ThreatCategory::DangerousCas),
-            ("F-16A", ThreatCategory::DangerousCas),
+            ("F-16A", ThreatCategory::StandardAir),
             ("☢F-16A", ThreatCategory::NukeCarrier),
             ("☢Su-24M", ThreatCategory::NukeCarrier),
             ("Su-24M", ThreatCategory::DangerousCas),

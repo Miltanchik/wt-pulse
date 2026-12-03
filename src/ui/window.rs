@@ -6,7 +6,8 @@ use crate::domain::tactical_advisor::RESET_CONFIRMATION_MSG;
 use crate::net::poller::{WorkerCommand, WM_APP_SNAPSHOT_UPDATED};
 use crate::ui::d2d_context::D2DRenderer;
 use crate::ui::focus_guard::{
-    FocusHookGuard, ForegroundProcessChecker, WM_APP_FOREGROUND_CHANGED,
+    find_running_war_thunder_hwnd, FocusHookGuard, ForegroundProcessChecker,
+    WM_APP_FOREGROUND_CHANGED,
 };
 use crate::ui::hotkeys::{
     register_global_hotkeys, unregister_global_hotkeys, HOTKEY_ID_TOGGLE_LOCK,
@@ -46,14 +47,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_SMOKE_EXIT: usize = 9001;
@@ -122,7 +123,6 @@ impl AppWindowState {
     /// Updates `SW_SHOW`/`SW_SHOWNA`/`SW_HIDE` and calls `SetWindowPos(HWND_TOPMOST)` strictly ONCE upon showing.
     pub fn sync_visibility_and_interactivity(&mut self, interactivity_changed: bool) {
         let interactive = self.is_interactive_mode();
-        let target_shown = self.should_be_shown();
 
         unsafe {
             if interactivity_changed {
@@ -131,8 +131,9 @@ impl AppWindowState {
                     ex_style &= !WS_EX_TRANSPARENT.0;
                     ex_style &= !WS_EX_NOACTIVATE.0;
                 } else {
-                    ex_style |= WS_EX_TRANSPARENT.0;
-                    ex_style |= WS_EX_NOACTIVATE.0;
+                    // CRITICAL: Always enforce WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE when locked
+                    // so Windows completely bypasses our HWND for mouse hit-testing & cursor rendering!
+                    ex_style |= WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
                     self.nickname_focused = false;
                     self.hk_capture = HotkeyCaptureTarget::None;
                     self.expanded_alert = None;
@@ -149,8 +150,20 @@ impl AppWindowState {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
+
+                // When locking Settings back into gameplay, immediately return focus to War Thunder
+                // so the game re-locks raw mouse input and hides the Windows cursor!
+                if !interactive {
+                    if let Some(wt_hwnd) = find_running_war_thunder_hwnd() {
+                        let _ = SetForegroundWindow(wt_hwnd);
+                        self.wt_in_foreground = true;
+                    } else {
+                        self.wt_in_foreground = self.fg_checker.is_war_thunder_active(self.hwnd);
+                    }
+                }
             }
 
+            let target_shown = self.should_be_shown();
             if target_shown && !self.window_currently_shown {
                 let _ = ShowWindow(self.hwnd, if interactive { SW_SHOW } else { SW_SHOWNA });
                 // Assert HWND_TOPMOST strictly ONCE when transitioning from hidden -> shown!
@@ -284,7 +297,9 @@ pub fn create_and_run_overlay(
             lpfnWndProc: Some(overlay_wnd_proc),
             hInstance: hinstance.into(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            // Null class cursor so Windows NEVER draws a default arrow cursor over War Thunder;
+            // arrow cursor is set explicitly in WM_SETCURSOR strictly when Settings is unlocked!
+            hCursor: HCURSOR::default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -295,10 +310,9 @@ pub fn create_and_run_overlay(
         let first_run_modal = initial_cfg.player_nickname.trim().is_empty() && !smoke_test_mode;
         let start_interactive = first_run_modal;
 
-        // DirectComposition renders purely to a DXGI swap chain — use WS_EX_NOREDIRECTIONBITMAP
-        // instead of WS_EX_LAYERED to avoid allocating an unused full-screen GDI bitmap (~33 MB at 4K)!
-        let mut ex_flags =
-            WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
+        // CRITICAL: WS_EX_LAYERED MUST remain set so WS_EX_TRANSPARENT performs true cross-process
+        // kernel mouse click-through without ever capturing or showing the desktop cursor over War Thunder!
+        let mut ex_flags = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
         if !start_interactive {
             ex_flags |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
         }
@@ -513,6 +527,14 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(HTCLIENT as isize);
             }
             return LRESULT(HTTRANSPARENT as isize);
+        }
+
+        WM_SETCURSOR => {
+            if st.is_interactive_mode() && (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
         WM_APP_FOREGROUND_CHANGED => {

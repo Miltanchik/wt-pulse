@@ -577,6 +577,7 @@ pub fn run_telemetry_worker(
                 }
                 if let Ok(ind) = client.fetch_indicators() {
                     if ind.valid && !ind.vehicle_type.trim().is_empty() {
+                        match_tracker.observe_local_army(&ind.army);
                         tactical_advisor.record_player_spawn(
                             &ind.vehicle_type,
                             Some(&ind.army),
@@ -929,7 +930,8 @@ fn collect_hud_events(
                 id: item.id,
                 event: parsed,
             });
-        } else if !is_known_ignored_hud_message(item.msg) {
+        } else if !is_known_ignored_hud_message(item.msg) && item.msg.contains('(') {
+            // Only log messages containing `(Vehicle)` so pure AI-vs-AI & engine-status lines don't spam disk!
             debug_logger.log_unparsed(item.stream, item.id, item.enemy, item.msg);
         }
     }
