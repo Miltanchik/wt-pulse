@@ -7,17 +7,17 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    GetClientRect, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
 };
 
 struct BgraFrame {
@@ -143,7 +143,49 @@ impl WtScreenReader {
         foreground_wt_rect().is_some()
     }
 
-    /// Scans the War Thunder Spawn Screen (top-right SP balance + orange-framed selected vehicle card + preset text).
+    /// Returns true if War Thunder (`aces.exe`) is focused and Tab is NOT held.
+    pub fn is_wt_foreground_without_tab() -> bool {
+        let tab_down = unsafe { (GetAsyncKeyState(VK_TAB.0 as i32) as u16 & 0x8000) != 0 };
+        if tab_down {
+            return false;
+        }
+        foreground_wt_rect().is_some()
+    }
+
+    /// Scans War Thunder's top-right SP counter (`"Очки возрождения: X"` / `"Spawn Points: X"`),
+    /// shared by BOTH the Spawn Screen and the `Tab` Scoreboard in Ground RB!
+    fn scan_top_right_sp_balance(&mut self, wt_rect: RECT) -> Option<u32> {
+        let win_w = (wt_rect.right - wt_rect.left).max(0) as usize;
+        let win_h = (wt_rect.bottom - wt_rect.top).max(0) as usize;
+        if win_w < 800 || win_h < 600 {
+            return None;
+        }
+        let _ = self.ensure_ocr()?;
+
+        let sp_x = wt_rect.left + ((win_w as f32) * 0.42) as i32;
+        let sp_y = wt_rect.top;
+        let sp_w = (wt_rect.right - sp_x).max(0) as usize;
+
+        // Progressive vertical strips:
+        // 1) 0..4.5%: isolates WT's top-right header cleanly ABOVE any docked overlay widget at y ~ 3%
+        // 2) 0..9.0%: standard 1080p/1440p/4K HUD margin
+        // 3) 0..15.0%: large UI scale fallback
+        for height_frac in [0.045f32, 0.090f32, 0.150f32] {
+            let strip_h = ((win_h as f32) * height_frac) as usize;
+            if let Some(sp_frame) = capture_screen_roi(sp_x, sp_y, sp_w, strip_h) {
+                let upscaled = sp_frame.upscale_2x_for_ocr();
+                if let Some(lines) = self.recognize_lines(&upscaled) {
+                    if let Some(sp) = parse_sp_balance_from_ocr_lines(&lines) {
+                        return Some(sp);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Scans the War Thunder Spawn Screen (top-right SP balance + orange-framed selected vehicle card
+    /// in either the top Spawn Screen slot bar or bottom crew bar + preset text).
     pub fn scan_spawn_screen(&mut self) -> Option<SpawnScreenObservation> {
         let wt_rect = foreground_wt_rect()?;
         let win_w = (wt_rect.right - wt_rect.left).max(0) as usize;
@@ -153,81 +195,82 @@ impl WtScreenReader {
         }
 
         let _ = self.ensure_ocr()?;
-        let mut obs = SpawnScreenObservation::default();
+        let mut obs = SpawnScreenObservation {
+            sp_balance: self.scan_top_right_sp_balance(wt_rect),
+            ..Default::default()
+        };
 
-        // 1. Top-Right Header ROI: "Очки возрождения: X" / "Spawn Points: X"
-        //    First scan the tight top header strip (y = 0%..6.5%) with 2x upscaling so we read
-        //    War Thunder's exact SP counter ABOVE any overlay widgets or vehicle cards.
-        //    Fall back to a slightly taller strip (0%..13%) only if the tight strip had no match.
-        let sp_x = wt_rect.left + ((win_w as f32) * 0.56) as i32;
-        let sp_y = wt_rect.top;
-        let sp_w = ((win_w as f32) * 0.44) as usize;
-        let tight_sp_h = ((win_h as f32) * 0.065) as usize;
-        if let Some(sp_frame) = capture_screen_roi(sp_x, sp_y, sp_w, tight_sp_h) {
-            let upscaled = sp_frame.upscale_2x_for_ocr();
-            if let Some(lines) = self.recognize_lines(&upscaled) {
-                obs.sp_balance = parse_sp_balance_from_ocr_lines(&lines);
-            }
-        }
-        if obs.sp_balance.is_none() {
-            let wide_sp_h = ((win_h as f32) * 0.13) as usize;
-            if let Some(sp_frame) = capture_screen_roi(sp_x, sp_y, sp_w, wide_sp_h) {
-                let upscaled = sp_frame.upscale_2x_for_ocr();
-                if let Some(lines) = self.recognize_lines(&upscaled) {
-                    obs.sp_balance = parse_sp_balance_from_ocr_lines(&lines);
-                }
-            }
-        }
+        // 2. Crew Vehicle Bar ROI: in modern War Thunder Ground RB Spawn Screen, the horizontal
+        //    crew slot carousel sits near the top (`y = 3.5%..24%`), while in other layouts/scales
+        //    it sits at the bottom (`y = 74%..98%`). Scan both and pick the strongest active orange frame!
+        let candidate_bars = [
+            (
+                wt_rect.left + ((win_w as f32) * 0.01) as i32,
+                wt_rect.top + ((win_h as f32) * 0.035) as i32,
+                ((win_w as f32) * 0.96) as usize,
+                ((win_h as f32) * 0.21) as usize,
+            ),
+            (
+                wt_rect.left + ((win_w as f32) * 0.02) as i32,
+                wt_rect.top + ((win_h as f32) * 0.74) as i32,
+                ((win_w as f32) * 0.96) as usize,
+                ((win_h as f32) * 0.24) as usize,
+            ),
+        ];
 
-        // 2. Bottom Vehicle Bar ROI: detect orange-framed active card, read top-left SP (white/red),
-        //    top-right backup badge, and bottom vehicle name.
-        let bar_x = wt_rect.left + ((win_w as f32) * 0.04) as i32;
-        let bar_y = wt_rect.top + ((win_h as f32) * 0.74) as i32;
-        let bar_w = ((win_w as f32) * 0.92) as usize;
-        let bar_h = ((win_h as f32) * 0.24) as usize;
-
-        if let Some(bar_frame) = capture_screen_roi(bar_x, bar_y, bar_w, bar_h) {
-            if let Some((cx, cy, cw, ch)) = detect_active_orange_card(&bar_frame) {
-                if let Some(card) = bar_frame.crop(cx, cy, cw, ch) {
-                    // Top-left SP cost corner (strictly ignores BR / crew level / K/D overlays)
-                    if let Some(tl) = card.crop(0, 0, (cw * 48) / 100, (ch * 36) / 100) {
-                        obs.cost_is_red = has_red_sp_text(&tl);
-                        let tl_up = tl.upscale_2x_for_ocr();
-                        if let Some(lines) = self.recognize_lines(&tl_up) {
-                            let raw = lines
-                                .iter()
-                                .map(|l| l.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            obs.selected_cost_sp = parse_card_sp_cost(&raw);
-                        }
-                    }
-
-                    // Top-right backup badge corner
-                    if let Some(tr) =
-                        card.crop((cw * 60) / 100, 0, (cw * 40) / 100, (ch * 36) / 100)
-                    {
-                        obs.has_backup_badge = has_backup_badge_pixels(&tr);
-                    }
-
-                    // Bottom vehicle label strip
-                    if let Some(bot) =
-                        card.crop(0, (ch * 60) / 100, cw, ch.saturating_sub((ch * 60) / 100))
-                    {
-                        if let Some(lines) = self.recognize_lines(&bot) {
-                            obs.selected_vehicle = extract_vehicle_name_from_card_lines(&lines);
+        let mut best_card: Option<(BgraFrame, u32)> = None;
+        for (bx, by, bw, bh) in candidate_bars {
+            if let Some(bar_frame) = capture_screen_roi(bx, by, bw, bh) {
+                if let Some((cx, cy, cw, ch, score)) = detect_active_orange_card(&bar_frame) {
+                    if best_card.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
+                        if let Some(card) = bar_frame.crop(cx, cy, cw, ch) {
+                            best_card = Some((card, score));
                         }
                     }
                 }
             }
         }
 
-        // 3. Preset selector area above vehicle bar (only when we saw a valid SP balance or card)
+        if let Some((card, _)) = best_card {
+            let cw = card.width;
+            let ch = card.height;
+            // Top-left SP cost corner (strictly ignores BR / crew level / K/D overlays)
+            if let Some(tl) = card.crop(0, 0, (cw * 52) / 100, (ch * 38) / 100) {
+                obs.cost_is_red = has_red_sp_text(&tl);
+                let tl_up = tl.upscale_2x_for_ocr();
+                if let Some(lines) = self.recognize_lines(&tl_up) {
+                    let raw = lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .filter(|t| !is_own_overlay_text(t))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    obs.selected_cost_sp = parse_card_sp_cost(&raw);
+                }
+            }
+
+            // Top-right backup badge corner
+            if let Some(tr) = card.crop((cw * 58) / 100, 0, (cw * 42) / 100, (ch * 38) / 100) {
+                obs.has_backup_badge = has_backup_badge_pixels(&tr);
+            }
+
+            // Bottom vehicle label strip (2x upscaled for crisp Cyrillic/Latin model names)
+            if let Some(bot) =
+                card.crop(0, (ch * 56) / 100, cw, ch.saturating_sub((ch * 56) / 100))
+            {
+                let bot_up = bot.upscale_2x_for_ocr();
+                if let Some(lines) = self.recognize_lines(&bot_up) {
+                    obs.selected_vehicle = extract_vehicle_name_from_card_lines(&lines);
+                }
+            }
+        }
+
+        // 3. Preset selector area (only when we saw a valid SP balance or card)
         if obs.sp_balance.is_some() || obs.selected_vehicle.is_some() {
-            let pre_x = wt_rect.left + ((win_w as f32) * 0.20) as i32;
-            let pre_y = wt_rect.top + ((win_h as f32) * 0.56) as i32;
-            let pre_w = ((win_w as f32) * 0.60) as usize;
-            let pre_h = ((win_h as f32) * 0.20) as usize;
+            let pre_x = wt_rect.left + ((win_w as f32) * 0.04) as i32;
+            let pre_y = wt_rect.top + ((win_h as f32) * 0.24) as i32;
+            let pre_w = ((win_w as f32) * 0.68) as usize;
+            let pre_h = ((win_h as f32) * 0.52) as usize;
             if let Some(pre_frame) = capture_screen_roi(pre_x, pre_y, pre_w, pre_h) {
                 if let Some(lines) = self.recognize_lines(&pre_frame) {
                     obs.detected_preset_text = extract_preset_hint(&lines);
@@ -245,8 +288,8 @@ impl WtScreenReader {
         }
     }
 
-    /// Scans the Tab scoreboard into left (Allies) and right (Enemies) columns,
-    /// classifying dark-gray dimmed nicknames without active vehicles as eliminated players.
+    /// Scans the Tab scoreboard for top-right SP balance (`Очки возрождения: X`) + left (Allies)
+    /// and right (Enemies) columns, classifying dimmed nicknames as eliminated players.
     pub fn scan_tab_scoreboard(&mut self) -> Option<TabScoreboardObservation> {
         let wt_rect = foreground_wt_rect()?;
         let win_w = (wt_rect.right - wt_rect.left).max(0) as usize;
@@ -256,16 +299,22 @@ impl WtScreenReader {
         }
         let _ = self.ensure_ocr()?;
 
+        let mut obs = TabScoreboardObservation {
+            sp_balance: self.scan_top_right_sp_balance(wt_rect),
+            ..Default::default()
+        };
+
         // Scoreboard central panel (left half = Allies, right half = Enemies)
         let sx = wt_rect.left + ((win_w as f32) * 0.04) as i32;
         let sy = wt_rect.top + ((win_h as f32) * 0.16) as i32;
         let sw = ((win_w as f32) * 0.92) as usize;
         let sh = ((win_h as f32) * 0.70) as usize;
 
-        let board = capture_screen_roi(sx, sy, sw, sh)?;
+        let Some(board) = capture_screen_roi(sx, sy, sw, sh) else {
+            return obs.sp_balance.map(|_| obs);
+        };
         let half_w = board.width / 2;
 
-        let mut obs = TabScoreboardObservation::default();
         let mut seen_ally_keys: HashSet<String> = HashSet::with_capacity(20);
         let mut seen_enemy_keys: HashSet<String> = HashSet::with_capacity(20);
         let mut saw_any_player_row = false;
@@ -320,11 +369,14 @@ impl WtScreenReader {
             }
         }
 
-        if !saw_any_player_row {
-            return None;
+        if saw_any_player_row {
+            obs.alive_enemies_seen = Some(obs.alive_enemy_names.len());
+            Some(obs)
+        } else if obs.sp_balance.is_some() {
+            Some(obs)
+        } else {
+            None
         }
-        obs.alive_enemies_seen = Some(obs.alive_enemy_names.len());
-        Some(obs)
     }
 
     fn recognize_lines(&mut self, frame: &BgraFrame) -> Option<Vec<OcrLineBox>> {
@@ -387,7 +439,8 @@ fn create_best_ocr_engine() -> Option<OcrEngine> {
     OcrEngine::TryCreateFromUserProfileLanguages().ok()
 }
 
-/// Checks if foreground window belongs to `aces.exe` (War Thunder) and returns its screen RECT.
+/// Checks if foreground window belongs to `aces.exe` (War Thunder) and returns its exact client-area screen RECT.
+/// Using `GetClientRect` + `ClientToScreen` ensures windowed-mode title bars and borders never offset OCR ROIs!
 fn foreground_wt_rect() -> Option<RECT> {
     unsafe {
         let fg: HWND = GetForegroundWindow();
@@ -421,6 +474,27 @@ fn foreground_wt_rect() -> Option<RECT> {
         if !is_wt {
             return None;
         }
+
+        let mut client = RECT::default();
+        if GetClientRect(fg, &mut client).is_ok() {
+            let cw = client.right - client.left;
+            let ch = client.bottom - client.top;
+            if cw >= 800 && ch >= 600 {
+                let mut tl = POINT {
+                    x: client.left,
+                    y: client.top,
+                };
+                if ClientToScreen(fg, &mut tl).as_bool() {
+                    return Some(RECT {
+                        left: tl.x,
+                        top: tl.y,
+                        right: tl.x + cw,
+                        bottom: tl.y + ch,
+                    });
+                }
+            }
+        }
+
         let mut rect = RECT::default();
         GetWindowRect(fg, &mut rect).ok()?;
         Some(rect)
@@ -492,8 +566,8 @@ fn capture_screen_roi(x: i32, y: i32, w: usize, h: usize) -> Option<BgraFrame> {
     }
 }
 
-/// Locates the orange-bordered active vehicle card inside the bottom bar ROI.
-fn detect_active_orange_card(bar: &BgraFrame) -> Option<(usize, usize, usize, usize)> {
+/// Locates the orange-bordered active vehicle card inside a crew slot bar ROI, returning `(x, y, w, h, score)`.
+fn detect_active_orange_card(bar: &BgraFrame) -> Option<(usize, usize, usize, usize, u32)> {
     let mut col_hits = vec![0u32; bar.width];
     let mut row_hits = vec![0u32; bar.height];
 
@@ -551,7 +625,7 @@ fn detect_active_orange_card(bar: &BgraFrame) -> Option<(usize, usize, usize, us
         }
     }
 
-    let (x0, x1, _) = best_span?;
+    let (x0, x1, score) = best_span?;
 
     // Find vertical bounds of the orange border strictly within [x0..=x1]
     let mut y_min = bar.height;
@@ -573,7 +647,7 @@ fn detect_active_orange_card(bar: &BgraFrame) -> Option<(usize, usize, usize, us
     if y_max <= y_min + 28 {
         return None;
     }
-    Some((x0, y_min, x1 - x0 + 1, y_max - y_min + 1))
+    Some((x0, y_min, x1 - x0 + 1, y_max - y_min + 1, score))
 }
 
 fn has_red_sp_text(frame: &BgraFrame) -> bool {
@@ -636,61 +710,109 @@ fn is_dimmed_eliminated_text(frame: &BgraFrame, line: &OcrLineBox) -> bool {
 }
 
 /// Line-by-line parser for `"Очки возрождения: 1427"` / `"Spawn Points: 1427"`.
-/// Strictly ignores WT Pulse's own overlay lines (`Баланс ОВ:`, `Остаток:`, `Списание:`, `ТАКТИКА`)
-/// so the overlay can NEVER read back its own stale SP value in a feedback loop!
+/// - Sorts OCR boxes in top-to-bottom, left-to-right reading order so split `"Очки возрождения:"` + `"1427"`
+///   boxes ALWAYS join in the right sequence.
+/// - Strips WT Pulse's own overlay lines (`Баланс ОВ:`, `В бою:`, `Остаток:`, `Списание:`, `ТАКТИКА`, `АВИАУДАР`)
+///   without discarding `"Очки возрождения: X"` if OCR grouped an overlay badge onto the end of the same line!
 fn parse_sp_balance_from_ocr_lines(lines: &[OcrLineBox]) -> Option<u32> {
-    // 1. Prefer an individual clean line containing the official War Thunder SP label
-    for line in lines {
-        if is_own_overlay_text(&line.text) {
-            continue;
-        }
-        if let Some(val) = parse_sp_balance_from_ocr(&line.text) {
-            return Some(val);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut ordered: Vec<&OcrLineBox> = lines.iter().collect();
+    ordered.sort_by_key(|l| (l.y / 18, l.x));
+
+    // 1. Prefer an individual line containing the official War Thunder SP label
+    for line in &ordered {
+        if let Some(clean_part) = sanitize_line_for_sp_ocr(&line.text) {
+            if let Some(val) = parse_sp_balance_from_ocr(&clean_part) {
+                return Some(val);
+            }
         }
     }
 
-    // 2. Fallback: join ONLY non-overlay lines (handles label and number split onto adjacent OCR boxes)
-    let filtered: Vec<&str> = lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .filter(|t| !is_own_overlay_text(t))
-        .collect();
-    if filtered.is_empty() {
+    // 2. Fallback: join sanitized non-overlay lines in reading order (handles split label + number boxes)
+    let mut parts: Vec<String> = Vec::with_capacity(ordered.len());
+    for line in &ordered {
+        if let Some(clean_part) = sanitize_line_for_sp_ocr(&line.text) {
+            parts.push(clean_part);
+        }
+    }
+    if parts.is_empty() {
         return None;
     }
-    parse_sp_balance_from_ocr(&filtered.join(" "))
+    parse_sp_balance_from_ocr(&parts.join(" "))
 }
+
+const OWN_OVERLAY_MARKERS: &[&str] = &[
+    "баланс ов",
+    "тактика",
+    "выбор:",
+    "в бою:",
+    "класс:",
+    "остаток:",
+    "активно в бою",
+    "списание:",
+    "недостаточно",
+    "подвесы",
+    "модификатор",
+    "авиаудар",
+    "новый бой",
+    "выбывшие",
+    "совет:",
+];
+
+const WT_SP_ANCHORS: &[&str] = &[
+    "очки возрождения",
+    "0чки возрождения",
+    "очки возрожд",
+    "чки возрождения",
+    "чки возрожд",
+    "возрождения",
+    "возрожд",
+    "spawn points",
+    "spawn point",
+];
 
 fn is_own_overlay_text(raw: &str) -> bool {
     let lc = raw.to_lowercase();
-    lc.contains("баланс ов")
-        || lc.contains("тактика")
-        || lc.contains("остаток:")
-        || lc.contains("списание:")
-        || lc.contains("недостаточно")
-        || lc.contains("подвесы")
-        || lc.contains("модификатор")
-        || lc.contains("авиаудар")
+    OWN_OVERLAY_MARKERS.iter().any(|m| lc.contains(m))
+}
+
+/// Keeps official War Thunder SP text even if an overlay header/badge (`АВИАУДАР` / `ТАКТИКА`)
+/// was grouped onto the tail of the same OCR line, while completely dropping pure overlay lines.
+fn sanitize_line_for_sp_ocr(raw: &str) -> Option<String> {
+    let lc = raw.to_lowercase();
+    let first_anchor_pos = WT_SP_ANCHORS.iter().filter_map(|a| lc.find(a)).min();
+
+    if let Some(anchor_pos) = first_anchor_pos {
+        let mut cut_end = lc.len();
+        for marker in OWN_OVERLAY_MARKERS {
+            if let Some(rel) = lc[anchor_pos..].find(marker) {
+                cut_end = cut_end.min(anchor_pos + rel);
+            }
+        }
+        let slice = lc[anchor_pos..cut_end].trim();
+        if slice.is_empty() {
+            None
+        } else {
+            Some(slice.to_string())
+        }
+    } else if OWN_OVERLAY_MARKERS.iter().any(|m| lc.contains(m)) {
+        None
+    } else {
+        Some(raw.trim().to_string())
+    }
 }
 
 /// Parses `"Очки возрождения: 1427"` / `"Spawn Points: 1427"` from top-right OCR text.
 /// Intentionally does NOT match bare `"ов:"` / `"sp:"` so WT Pulse's own `"Баланс ОВ:"` or
 /// vehicle card `"2500 ОВ"` can NEVER hijack the player's SP balance!
 pub fn parse_sp_balance_from_ocr(raw: &str) -> Option<u32> {
-    if is_own_overlay_text(raw) {
-        return None;
-    }
-    let lc = raw.to_lowercase();
-    let anchors = [
-        "очки возрождения",
-        "очки возрожд",
-        "возрождения",
-        "возрожд",
-        "spawn points",
-        "spawn point",
-    ];
+    let sanitized = sanitize_line_for_sp_ocr(raw)?;
+    let lc = sanitized.to_lowercase();
 
-    for anchor in anchors {
+    for anchor in WT_SP_ANCHORS {
         if let Some(pos) = lc.find(anchor) {
             let after = &lc[pos + anchor.len()..];
             if let Some(val) = extract_sp_balance_integer(after) {
@@ -760,7 +882,7 @@ fn extract_first_sp_integer(s: &str) -> Option<u32> {
 fn extract_vehicle_name_from_card_lines(lines: &[OcrLineBox]) -> Option<String> {
     for line in lines {
         let trimmed = line.text.trim();
-        if trimmed.chars().count() < 2 {
+        if trimmed.chars().count() < 2 || is_own_overlay_text(trimmed) {
             continue;
         }
         // Skip pure numbers or BR decimals like "12.7" / "11.3"
@@ -768,10 +890,14 @@ fn extract_vehicle_name_from_card_lines(lines: &[OcrLineBox]) -> Option<String> 
         if !has_letter {
             continue;
         }
-        // Strip trailing BR number if OCR merged them onto one line
+        // Strip trailing BR number or "ОВ"/"SP" cost label if OCR merged them onto one line
         let cleaned = trimmed
             .split_whitespace()
             .filter(|tok| {
+                let lc_tok = tok.to_lowercase();
+                if lc_tok == "ов" || lc_tok == "sp" {
+                    return false;
+                }
                 let is_br = tok.contains('.')
                     && tok
                         .chars()
@@ -780,7 +906,7 @@ fn extract_vehicle_name_from_card_lines(lines: &[OcrLineBox]) -> Option<String> 
             })
             .collect::<Vec<_>>()
             .join(" ");
-        if cleaned.chars().count() >= 2 {
+        if cleaned.chars().count() >= 2 && cleaned.chars().any(|c| c.is_alphabetic()) {
             return Some(cleaned);
         }
     }
@@ -897,6 +1023,37 @@ mod tests {
             },
         ];
         assert_eq!(parse_sp_balance_from_ocr_lines(&mixed_lines), Some(1427));
+
+        // Split boxes in unsorted order + adjacent overlay badge on the same row must still read 1427!
+        let split_unsorted = vec![
+            OcrLineBox {
+                text: "1427".into(),
+                x: 420,
+                y: 8,
+                w: 60,
+                h: 16,
+            },
+            OcrLineBox {
+                text: "Очки возрождения:".into(),
+                x: 240,
+                y: 8,
+                w: 170,
+                h: 16,
+            },
+            OcrLineBox {
+                text: "В бою: Т-80БВМ | Класс: ОБТ".into(),
+                x: 200,
+                y: 64,
+                w: 260,
+                h: 16,
+            },
+        ];
+        assert_eq!(parse_sp_balance_from_ocr_lines(&split_unsorted), Some(1427));
+        assert_eq!(
+            parse_sp_balance_from_ocr("0чки возрождения: 935 АВИАУДАР ТАКТИКА"),
+            Some(935)
+        );
+        assert_eq!(parse_sp_balance_from_ocr("В бою: 2С38 | Класс: Лёгкий танк"), None);
 
         assert_eq!(parse_card_sp_cost("12.7  896"), Some(896));
         assert_eq!(parse_card_sp_cost("11.7"), None);

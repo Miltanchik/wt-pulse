@@ -12,7 +12,7 @@ use crate::domain::state::{ConnectionState, OverlaySnapshot};
 use crate::domain::stats_tracker::{current_unix_secs, StatsTracker};
 use crate::domain::tactical_advisor::TacticalAdvisor;
 use crate::net::client::WtHttpClient;
-use crate::net::endpoints::{GameChatItem, HudLogItem, HudMsgResponse};
+use crate::net::endpoints::{GameChatItem, HudLogItem, HudMsgResponse, IndicatorsResponse};
 use crate::ui::screen_reader::WtScreenReader;
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -233,6 +233,8 @@ pub fn run_telemetry_worker(
         force_meta_next_tick = false;
 
         let mut already_polled_hud_this_tick = false;
+        let was_candidate_map_active = candidate_map_active;
+        let mut pre_polled_indicators: Option<IndicatorsResponse> = None;
 
         if check_meta {
             let probe = match client.fetch_map_info() {
@@ -277,7 +279,7 @@ pub fn run_telemetry_worker(
                         let mission = client.fetch_mission().ok();
 
                         // While waiting to confirm battle entry (`!in_match`), calibrate cursors once
-                        // and observe `/state` + `/hudmsg` to confirm a real match and exclude Test Drive.
+                        // and observe `/indicators` + `/state` + `/hudmsg` to confirm a real match and exclude Test Drive.
                         let state_valid = if !state_machine.in_match() {
                             if !candidate_map_active {
                                 candidate_map_active = true;
@@ -289,6 +291,9 @@ pub fn run_telemetry_worker(
                                 empty_evt_polls = 0;
                                 empty_dmg_polls = 0;
                                 empty_chat_polls = 0;
+                                // Reset per-match tactical memory ONCE when the new map's Spawn Screen loads,
+                                // so pre-spawn SP (`450 ОВ`) & selected vehicle card read before spawning are NOT wiped!
+                                tactical_advisor.reset_match_memory();
                                 calibrate_battle_entry_cursors(
                                     &mut client,
                                     &mut last_evt_id,
@@ -374,7 +379,16 @@ pub fn run_telemetry_worker(
                                 pending_candidate_chats.clear();
                             }
 
-                            client.fetch_state().map(|s| s.valid).unwrap_or(false)
+                            // In Ground RB (`ТРБ`), `/state` is aircraft-only (`valid: false` in tanks!),
+                            // whereas `/indicators` turns `valid: true` the instant a tank spawns!
+                            let ind_opt = client.fetch_indicators().ok();
+                            let ind_valid = ind_opt.as_ref().map(|i| i.valid).unwrap_or(false);
+                            pre_polled_indicators = ind_opt;
+                            if ind_valid {
+                                true
+                            } else {
+                                client.fetch_state().map(|s| s.valid).unwrap_or(false)
+                            }
                         } else {
                             // Already in confirmed match: do not depend on `/state` (respawn/spectator sets valid=false)
                             true
@@ -399,7 +413,9 @@ pub fn run_telemetry_worker(
                     empty_dmg_polls = 0;
                     empty_chat_polls = 0;
                     match_tracker.reset_match();
-                    tactical_advisor.reset_match_memory();
+                    if !was_candidate_map_active {
+                        tactical_advisor.reset_match_memory();
+                    }
                     let resumed_cursors =
                         stats_tracker.begin_new_match(match_id, fingerprint, entered_at_unix);
 
@@ -575,9 +591,15 @@ pub fn run_telemetry_worker(
                         maybe_fire_cue(&mut sound_engine, &cfg, cue);
                     }
                 }
-                if let Ok(ind) = client.fetch_indicators() {
-                    if ind.valid && !ind.vehicle_type.trim().is_empty() {
-                        match_tracker.observe_local_army(&ind.army);
+                let ind_result = match pre_polled_indicators.take() {
+                    Some(ind) => Ok(ind),
+                    None => client.fetch_indicators(),
+                };
+                if let Ok(ind) = ind_result {
+                    if ind.valid {
+                        if !ind.army.trim().is_empty() {
+                            match_tracker.observe_local_army(&ind.army);
+                        }
                         tactical_advisor.record_player_spawn(
                             &ind.vehicle_type,
                             Some(&ind.army),
@@ -585,18 +607,20 @@ pub fn run_telemetry_worker(
                             &loadout_db,
                         );
                     } else {
-                        tactical_advisor.mark_returned_to_spawn_screen();
-                        if cfg.enable_screen_ocr
-                            && cfg.show_tactical_hud
-                            && now.duration_since(last_spawn_ocr)
-                                >= Duration::from_millis(OCR_SCAN_COOLDOWN_MS)
-                        {
-                            last_spawn_ocr = now;
-                            if let Some(obs) = screen_reader.scan_spawn_screen() {
-                                tactical_advisor
-                                    .apply_spawn_screen_observation(obs, &db, &loadout_db);
-                            }
-                        }
+                        tactical_advisor.on_indicators_invalid();
+                    }
+                }
+                if !tactical_advisor.is_in_active_vehicle()
+                    && cfg.enable_screen_ocr
+                    && cfg.show_tactical_hud
+                    && now.duration_since(last_spawn_ocr)
+                        >= Duration::from_millis(OCR_SCAN_COOLDOWN_MS)
+                {
+                    last_spawn_ocr = now;
+                    if let Some(obs) = screen_reader.scan_spawn_screen() {
+                        tactical_advisor.apply_spawn_screen_observation(obs, &db, &loadout_db);
+                    } else if WtScreenReader::is_wt_foreground_without_tab() {
+                        tactical_advisor.notify_spawn_screen_closed_in_battle(&db, &loadout_db);
                     }
                 }
             } else if candidate_map_active
@@ -612,7 +636,7 @@ pub fn run_telemetry_worker(
             }
         }
 
-        // On-demand Tab scoreboard scan while player holds Tab in War Thunder (syncs BOTH TacticalAdvisor & MatchTracker!)
+        // On-demand Tab scoreboard scan while player holds Tab in War Thunder (syncs SP balance + TacticalAdvisor + MatchTracker!)
         if state_machine.in_match()
             && cfg.enable_screen_ocr
             && (cfg.show_tactical_hud || cfg.show_enemy_roster)
@@ -621,13 +645,19 @@ pub fn run_telemetry_worker(
         {
             last_tab_ocr = now;
             if let Some(tab_obs) = screen_reader.scan_tab_scoreboard() {
-                match_tracker.sync_tab_roster(
-                    &tab_obs.alive_ally_names,
-                    &tab_obs.eliminated_allies,
-                    &tab_obs.alive_enemy_names,
-                    &tab_obs.eliminated_enemies,
-                    now,
-                );
+                if !tab_obs.alive_ally_names.is_empty()
+                    || !tab_obs.eliminated_allies.is_empty()
+                    || !tab_obs.alive_enemy_names.is_empty()
+                    || !tab_obs.eliminated_enemies.is_empty()
+                {
+                    match_tracker.sync_tab_roster(
+                        &tab_obs.alive_ally_names,
+                        &tab_obs.eliminated_allies,
+                        &tab_obs.alive_enemy_names,
+                        &tab_obs.eliminated_enemies,
+                        now,
+                    );
+                }
                 tactical_advisor.apply_tab_observation(tab_obs);
                 sync_disconnected_to_tactical(&mut match_tracker, &mut tactical_advisor);
             }
@@ -1221,29 +1251,29 @@ fn observe_local_vehicle_from_event(
         CombatEvent::Kill {
             attacker, victim, ..
         } => {
-            if attacker.canonical_key == my_nick {
-                advisor.record_player_spawn(&attacker.vehicle, None, tactical_db, loadout_db);
+            if attacker.canonical_key == my_nick && victim.canonical_key != my_nick {
+                advisor.observe_active_hud_vehicle(&attacker.vehicle, tactical_db, loadout_db);
             }
             if victim.canonical_key == my_nick {
-                advisor.record_player_spawn(&victim.vehicle, None, tactical_db, loadout_db);
+                advisor.mark_player_died_in_hud(&victim.vehicle, tactical_db, loadout_db);
             }
         }
         CombatEvent::CriticalOrFire { attacker, .. }
         | CombatEvent::PlayerSpottedAlive { actor: attacker, .. } => {
             if attacker.canonical_key == my_nick {
-                advisor.record_player_spawn(&attacker.vehicle, None, tactical_db, loadout_db);
+                advisor.observe_active_hud_vehicle(&attacker.vehicle, tactical_db, loadout_db);
             }
         }
         CombatEvent::SelfDeath { victim, .. } => {
             if victim.canonical_key == my_nick {
-                advisor.record_player_spawn(&victim.vehicle, None, tactical_db, loadout_db);
+                advisor.mark_player_died_in_hud(&victim.vehicle, tactical_db, loadout_db);
             }
         }
         CombatEvent::ZoneCapture {
             actor: Some(actor), ..
         } => {
             if actor.canonical_key == my_nick {
-                advisor.record_player_spawn(&actor.vehicle, None, tactical_db, loadout_db);
+                advisor.observe_active_hud_vehicle(&actor.vehicle, tactical_db, loadout_db);
             }
         }
         _ => {}

@@ -6,7 +6,7 @@ SetCompressor /SOLID lzma
 !define APP_NAME "WT Pulse"
 !define APP_EXE "wt-pulse.exe"
 !ifndef APP_VERSION
-    !define APP_VERSION "1.4.1"
+    !define APP_VERSION "1.4.2"
 !endif
 !define APP_PUBLISHER "WT Pulse Companion"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WTPulse"

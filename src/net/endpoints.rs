@@ -117,11 +117,20 @@ pub struct StateResponse {
     pub valid: bool,
 }
 
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct IndicatorsResponse {
     pub valid: bool,
+    #[serde(deserialize_with = "deserialize_null_string")]
     pub army: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "deserialize_null_string")]
     pub vehicle_type: String,
 }

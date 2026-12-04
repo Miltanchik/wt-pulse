@@ -1,6 +1,6 @@
 [package]
 name = "wt-pulse"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "Ultra-lightweight legal Direct2D/DirectComposition tactical overlay companion for War Thunder"
 authors = ["WT Pulse"]

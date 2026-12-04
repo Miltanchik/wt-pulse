@@ -106,6 +106,7 @@ fn main() {
             sp_balance: Some(610),
             selected_vehicle: "Су-30СМ2".to_string(),
             selected_class: "Истребитель".to_string(),
+            in_active_vehicle: false,
             loadout_line: "Набор №5 (тяж. ударный) · Альт.: Набор №1".to_string(),
             price_modifiers_line: "Скидка за разведку (Авиаудар) + Ударные подвесы".to_string(),
             deduction_sp: Some(896),

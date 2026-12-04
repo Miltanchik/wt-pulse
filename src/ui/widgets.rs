@@ -970,13 +970,23 @@ fn draw_tactical_widget(
     draw_kv("Баланс ОВ:", &bal_str, rgba(255, 214, 10, 1.0), true, cy);
     cy += line_h;
 
-    // 2. Выбор
+    // 2. Выбор / Активная техника в бою
+    let choice_lbl = if tac.in_active_vehicle {
+        "В бою:"
+    } else {
+        "Выбор:"
+    };
     let choice_str = if tac.selected_vehicle == "—" || tac.selected_vehicle.is_empty() {
         "— | Класс: —".to_string()
     } else {
         format!("{} | Класс: {}", tac.selected_vehicle, tac.selected_class)
     };
-    draw_kv("Выбор:", &choice_str, rgba(244, 247, 252, 0.98), true, cy);
+    let choice_col = if tac.in_active_vehicle {
+        rgba(122, 244, 160, 0.98)
+    } else {
+        rgba(244, 247, 252, 0.98)
+    };
+    draw_kv(choice_lbl, &choice_str, choice_col, true, cy);
     cy += line_h;
 
     // 3. Подвесы авиации (из базы)
